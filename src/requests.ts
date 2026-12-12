@@ -1,0 +1,252 @@
+// requests.ts: the gatekeeper for sub-agent requests.
+//
+// The Proctor asks for a sub-agent by writing a JSON file into
+// <project>/.agent-terminal/requests/. Once a second the gatekeeper looks in
+// that folder and handles each file in turn:
+//   1. read it (and delete it, so it can never be handled twice);
+//   2. run every check;
+//   3. if any check fails, write the reasons to .agent-terminal/results/
+//      and open nothing;
+//   4. otherwise ask you in a dialog, and only on Approve open the sub-agent.
+
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { dialog, type BrowserWindow, type MessageBoxOptions } from 'electron';
+
+// A request that passed every check.
+export interface AgentRequest {
+  file: string; // the request's file name, e.g. "fix-tests.json"
+  name: string;
+  task: string;
+  folder: string; // absolute path, inside the project
+  owns: string[]; // absolute paths, inside the project
+  readOnly: boolean;
+}
+
+// Who a key belongs to. Every pane's process gets its own secret key.
+export type KeyOwner = 'proctor' | 'terminal' | 'subagent' | undefined;
+
+export interface GatekeeperOptions {
+  projectRoot: string; // absolute, with links already resolved
+  claudePath: string | null; // claude.exe, or null if it wasn't found
+  getWindow(): BrowserWindow | null;
+  keyOwner(key: string): KeyOwner;
+  runningAgents(): AgentRequest[]; // includes approved ones whose pane is still opening
+  hasRoomForPane(): boolean;
+  openAgent(request: AgentRequest): void;
+}
+
+const MAX_AGENTS = 2;
+const MAX_NAME_LENGTH = 40;
+const MAX_TASK_LENGTH = 2000;
+
+export function startGatekeeper(opts: GatekeeperOptions): void {
+  const requestsDir = path.join(opts.projectRoot, '.agent-terminal', 'requests');
+  fs.mkdirSync(requestsDir, { recursive: true });
+  fs.mkdirSync(path.join(opts.projectRoot, '.agent-terminal', 'results'), { recursive: true });
+
+  // One request at a time: while a dialog is open, new files wait their turn.
+  let busy = false;
+  setInterval(async () => {
+    if (busy) return;
+    busy = true;
+    try {
+      for (const file of listRequests(requestsDir)) await handleRequest(opts, requestsDir, file);
+    } finally {
+      busy = false;
+    }
+  }, 1000);
+}
+
+function listRequests(dir: string): string[] {
+  try {
+    return fs.readdirSync(dir).filter((f) => f.toLowerCase().endsWith('.json')).sort();
+  } catch {
+    return [];
+  }
+}
+
+async function handleRequest(opts: GatekeeperOptions, dir: string, file: string): Promise<void> {
+  const full = path.join(dir, file);
+  let raw: unknown;
+  try {
+    const stat = fs.statSync(full);
+    if (!stat.isFile()) return;
+    const text = fs.readFileSync(full, 'utf8').replace(/^\uFEFF/, ''); // PowerShell may add a BOM
+    try {
+      raw = JSON.parse(text);
+    } catch {
+      // Maybe it's still being written: look again next second, for up to 2 seconds.
+      if (Date.now() - stat.mtimeMs < 2000) return;
+      raw = undefined;
+    }
+    fs.rmSync(full);
+  } catch {
+    return; // gone or locked; look again next second
+  }
+
+  const { request, reasons } = checkRequest(opts, file, raw);
+  const name = typeof (raw as { name?: unknown } | undefined)?.name === 'string' ? (raw as { name: string }).name : undefined;
+  if (!request) {
+    writeResult(opts.projectRoot, file, { status: 'rejected', name, reasons });
+    return;
+  }
+  if (!(await askToApprove(opts.getWindow(), request, opts.projectRoot))) {
+    writeResult(opts.projectRoot, file, { status: 'denied', name });
+    return;
+  }
+  opts.openAgent(request);
+  writeResult(opts.projectRoot, file, { status: 'approved', name });
+}
+
+// Runs every check and collects every reason it fails, so the Proctor can
+// fix them all at once.
+function checkRequest(opts: GatekeeperOptions, file: string, raw: unknown): { request?: AgentRequest; reasons: string[] } {
+  if (raw === undefined) return { reasons: ['the file is not valid JSON'] };
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return { reasons: ['the file is not a JSON object'] };
+  const r = raw as Record<string, unknown>;
+  const reasons: string[] = [];
+  const root = opts.projectRoot;
+
+  // Who sent it? Only the Proctor's key is accepted.
+  const owner = typeof r.key === 'string' ? opts.keyOwner(r.key) : undefined;
+  if (owner === 'subagent') reasons.push('sub-agents cannot make requests themselves');
+  else if (owner === 'terminal') reasons.push('only the Proctor can make requests; this key belongs to a plain terminal pane');
+  else if (owner !== 'proctor') reasons.push('missing or unknown "key": only the Proctor can make requests (its key is in $env:AGENT_TERMINAL_KEY)');
+
+  // The fields and their types.
+  const name = typeof r.name === 'string' ? r.name.trim() : '';
+  if (!name || name.length > MAX_NAME_LENGTH) reasons.push(`"name" must be text, 1 to ${MAX_NAME_LENGTH} characters`);
+  const task = typeof r.task === 'string' ? r.task.trim() : '';
+  if (!task) reasons.push('"task" must be text and not empty');
+  else if (task.length > MAX_TASK_LENGTH) reasons.push(`"task" is longer than ${MAX_TASK_LENGTH} characters`);
+  else if (task.startsWith('-')) reasons.push('"task" must not start with "-" (claude would read it as an option)');
+  else if (task.includes('\0')) reasons.push('"task" must not contain NUL characters');
+  if (typeof r.readOnly !== 'boolean') reasons.push('"readOnly" must be true or false');
+  const readOnly = r.readOnly === true;
+
+  // The folder it works in: an existing folder inside the project.
+  let folder: string | null = null;
+  if (typeof r.folder !== 'string') {
+    reasons.push('"folder" must be text');
+  } else {
+    folder = resolveInside(root, r.folder);
+    if (!folder) reasons.push(`"folder" ${JSON.stringify(r.folder)} is not inside the project`);
+    else if (!isFolder(folder)) {
+      reasons.push(`"folder" ${JSON.stringify(r.folder)} is not an existing folder`);
+      folder = null;
+    }
+  }
+
+  // The paths it will edit: inside the project, not the app's own folder,
+  // and consistent with readOnly.
+  const owns: string[] = [];
+  if (!Array.isArray(r.owns) || !r.owns.every((p) => typeof p === 'string' && p.trim() !== '')) {
+    reasons.push('"owns" must be a list of paths');
+  } else {
+    const appFolder = path.join(root, '.agent-terminal');
+    for (const p of r.owns as string[]) {
+      const abs = resolveInside(root, p);
+      if (!abs) reasons.push(`"owns" path ${JSON.stringify(p)} is not inside the project`);
+      else if (isInsideOrSame(appFolder, abs)) reasons.push(`"owns" path ${JSON.stringify(p)} is inside .agent-terminal, which belongs to the app`);
+      else owns.push(abs);
+    }
+    if (readOnly && r.owns.length > 0) reasons.push('a readOnly sub-agent edits nothing, so "owns" must be empty');
+    if (!readOnly && r.owns.length === 0) reasons.push('"owns" is empty: list the paths it will edit, or set "readOnly" to true');
+  }
+
+  // The sub-agents already running: no shared paths, at most two, and room on screen.
+  const running = opts.runningAgents();
+  for (const mine of owns) {
+    for (const agent of running) {
+      for (const theirs of agent.owns) {
+        if (isInsideOrSame(mine, theirs) || isInsideOrSame(theirs, mine)) {
+          reasons.push(`"owns" path ${show(root, mine)} overlaps ${show(root, theirs)}, owned by running sub-agent "${agent.name}"`);
+        }
+      }
+    }
+  }
+  if (running.length >= MAX_AGENTS) reasons.push(`${running.length} sub-agents are already running (at most ${MAX_AGENTS}); wait for one to end`);
+  else if (!opts.hasRoomForPane()) reasons.push('there is no room for another pane (6 small panes are open); ask matt to close one');
+  if (!opts.claudePath) reasons.push('claude.exe was not found on PATH');
+
+  if (reasons.length > 0 || !folder) return { reasons };
+  return { request: { file, name, task, folder, owns, readOnly }, reasons };
+}
+
+// Turns a path from a request into an absolute path and returns it only if it
+// is inside the project. Links (junctions, symlinks) in the part that already
+// exists are followed first, so a link can't lead outside.
+function resolveInside(root: string, p: string): string | null {
+  if (p.includes('\0')) return null;
+  if (/^[\\/]{2}/.test(p)) return null; // \\server\share network paths: never touched
+  let existing = path.resolve(root, p);
+  const missing: string[] = [];
+  while (!fs.existsSync(existing)) {
+    const parent = path.dirname(existing);
+    if (parent === existing) return null;
+    missing.unshift(path.basename(existing));
+    existing = parent;
+  }
+  let real: string;
+  try {
+    real = fs.realpathSync.native(existing);
+  } catch {
+    return null;
+  }
+  const full = path.join(real, ...missing);
+  return isInsideOrSame(root, full) ? full : null;
+}
+
+function isInsideOrSame(parent: string, child: string): boolean {
+  const rel = path.relative(parent, child);
+  return rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
+}
+
+function isFolder(p: string): boolean {
+  try {
+    return fs.statSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+// A path as you'd write it in a request: relative to the project, with "/".
+function show(root: string, p: string): string {
+  return path.relative(root, p).split(path.sep).join('/') || '.';
+}
+
+async function askToApprove(win: BrowserWindow | null, request: AgentRequest, root: string): Promise<boolean> {
+  if (!win) return false; // the window is closing
+  const edits = request.readOnly
+    ? "Read-only: Claude Code's file-editing tools are turned off."
+    : 'Will edit:\n' + request.owns.map((p) => `  • ${show(root, p)}`).join('\n');
+  const options: MessageBoxOptions = {
+    type: 'question',
+    title: 'Sub-agent request',
+    message: `The Proctor wants to start a sub-agent: ${request.name}`,
+    detail:
+      `Task:\n${request.task}\n\n` +
+      `Works in: ${show(root, request.folder)}\n${edits}\n\n` +
+      'It opens in a new pane running Claude Code in normal permission mode, so it asks you before each edit or command.',
+    buttons: ['Approve', 'Deny'],
+    defaultId: 1, // Enter means Deny, so nothing is approved by accident
+    cancelId: 1,
+    noLink: true,
+  };
+  const { response } = await dialog.showMessageBox(win, options);
+  return response === 0;
+}
+
+// Writes the outcome next to the request's name in .agent-terminal/results/.
+// Statuses: rejected (with reasons), denied, approved, ended.
+export function writeResult(root: string, requestFile: string, result: Record<string, unknown>): void {
+  try {
+    const target = path.join(root, '.agent-terminal', 'results', path.basename(requestFile));
+    const body = { request: requestFile, ...result, time: new Date().toISOString() };
+    fs.writeFileSync(target + '.tmp', JSON.stringify(body, null, 2) + '\n');
+    fs.renameSync(target + '.tmp', target); // swap in whole, so it's never read half-written
+  } catch (err) {
+    console.error('could not write result for', requestFile, err);
+  }
+}

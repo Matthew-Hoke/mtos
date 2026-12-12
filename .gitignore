@@ -1,0 +1,7 @@
+node_modules/
+dist/
+
+# The playground is where the Proctor and its sub-agents work. Keep only
+# the Proctor's instructions; everything else in it is scratch work.
+playground/*
+!playground/CLAUDE.md

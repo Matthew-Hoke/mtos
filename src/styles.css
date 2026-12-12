@@ -1,0 +1,138 @@
+/* styles.css: how the window looks. All greys are solid colors. */
+
+html, body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  background: #141414;
+  color: #cccccc;
+  font: 12px "Segoe UI", system-ui, sans-serif;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+}
+
+/* The bar across the top: app name on the left, + on the right. */
+#toolbar {
+  flex: 0 0 32px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 6px 0 12px;
+  background: #181818;
+  border-bottom: 1px solid #2b2b2b;
+}
+
+#new-pane {
+  width: 28px;
+  height: 24px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: #cccccc;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+#new-pane:hover { background: #2d2d2d; color: #ffffff; }
+#new-pane:disabled { background: transparent; color: #555555; cursor: default; }
+
+/* The Proctor's column on the left, the grid of smaller panes on the right. */
+#layout {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  gap: 4px;
+  padding: 4px;
+}
+
+#proctor-column {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+}
+
+#side-grid {
+  flex: 0 0 40%;
+  min-width: 0;
+  display: grid;
+  gap: 4px;
+}
+/* No smaller panes: hide the grid so the Proctor fills the window. */
+#side-grid:empty { display: none; }
+
+/* One pane: a title bar above the terminal. */
+.pane {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: #1e1e1e;
+  border: 1px solid #2b2b2b;
+}
+
+.pane-title {
+  flex: 0 0 26px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 3px 0 10px;
+  background: #252526;
+  color: #9d9d9d;
+  border-top: 2px solid #252526;
+  cursor: default;
+  user-select: none;
+}
+.pane-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.pane-name {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.pane.proctor .pane-name { font-weight: 600; }
+
+/* Sub-agent panes: a purple tag after the name. */
+.pane-tag {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: #3b2f5e;
+  color: #cbbcff;
+  font-size: 11px;
+}
+
+/* The pane you're typing in gets a blue edge and brighter title. */
+.pane:focus-within .pane-title {
+  background: #2d2d30;
+  color: #e0e0e0;
+  border-top-color: #0078d4;
+}
+
+.pane-close {
+  width: 22px;
+  height: 20px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+.pane-close:hover { background: #c42b1c; color: #ffffff; }
+
+/* The terminal fills the rest of the pane. */
+.pane-term {
+  flex: 1;
+  min-height: 0;
+  padding: 4px 0 0 6px;
+  overflow: hidden;
+}
