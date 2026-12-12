@@ -1,11 +1,13 @@
-/* styles.css: how the window looks. All greys are solid colors. */
+/* styles.css: how the window looks. The colours come from the mtos logo:
+   near-black #0a0a0a, off-white #ededed, and the orange #ff5a1f of its cursor
+   bar, which marks the focused pane. Every grey is a solid colour. */
 
 html, body {
   margin: 0;
   height: 100%;
   overflow: hidden;
-  background: #141414;
-  color: #cccccc;
+  background: #0a0a0a;
+  color: #ededed;
   font: 12px "Segoe UI", system-ui, sans-serif;
 }
 
@@ -14,15 +16,20 @@ body {
   flex-direction: column;
 }
 
-/* The bar across the top: app name on the left, + on the right. */
+/* The bar across the top: the logo on the left, + on the right. */
 #toolbar {
-  flex: 0 0 32px;
+  flex: 0 0 34px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   padding: 0 6px 0 12px;
-  background: #181818;
-  border-bottom: 1px solid #2b2b2b;
+  background: #0a0a0a;
+  border-bottom: 1px solid #1f1f1f;
+}
+
+#logo {
+  display: block;
+  height: 17px;
 }
 
 #new-pane {
@@ -31,13 +38,13 @@ body {
   border: 0;
   border-radius: 4px;
   background: transparent;
-  color: #cccccc;
+  color: #ededed;
   font-size: 18px;
   line-height: 1;
   cursor: pointer;
 }
-#new-pane:hover { background: #2d2d2d; color: #ffffff; }
-#new-pane:disabled { background: transparent; color: #555555; cursor: default; }
+#new-pane:hover { background: #1f1f1f; color: #ff5a1f; }
+#new-pane:disabled { background: transparent; color: #4a4a4a; cursor: default; }
 
 /* The Proctor's column on the left, the grid of smaller panes on the right. */
 #layout {
@@ -63,15 +70,15 @@ body {
 /* No smaller panes: hide the grid so the Proctor fills the window. */
 #side-grid:empty { display: none; }
 
-/* One pane: a title bar above the terminal. */
+/* One pane: a title bar (its tab) above the terminal. */
 .pane {
   flex: 1;
   min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: #1e1e1e;
-  border: 1px solid #2b2b2b;
+  background: #0a0a0a;
+  border: 1px solid #262626;
 }
 
 .pane-title {
@@ -80,40 +87,64 @@ body {
   align-items: center;
   justify-content: space-between;
   padding: 0 3px 0 10px;
-  background: #252526;
-  color: #9d9d9d;
-  border-top: 2px solid #252526;
+  background: #141414;
+  color: #8f8f8f;
+  border-top: 2px solid #141414;
   cursor: default;
   user-select: none;
 }
 .pane-label {
+  flex: 1 1 0; /* all of the title bar except the close button */
   display: flex;
   align-items: center;
   gap: 8px;
   min-width: 0;
 }
+/* When space runs out, the tag shrinks first: the name is what you look for. */
 .pane-name {
+  flex: 0 0 auto;
+  max-width: 70%;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
 }
 .pane.proctor .pane-name { font-weight: 600; }
 
-/* Sub-agent panes: a purple tag after the name. */
-.pane-tag {
-  flex: none;
-  padding: 1px 6px;
-  border-radius: 3px;
-  background: #3b2f5e;
-  color: #cbbcff;
-  font-size: 11px;
+/* The pane you're typing in: an orange edge, like the logo's cursor bar. */
+.pane:focus-within .pane-title {
+  background: #1c1c1c;
+  color: #ededed;
+  border-top-color: #ff5a1f;
 }
 
-/* The pane you're typing in gets a blue edge and brighter title. */
-.pane:focus-within .pane-title {
-  background: #2d2d30;
-  color: #e0e0e0;
-  border-top-color: #0078d4;
+/* Sub-agent panes: each in its own colour (renderer.ts sets --agent and a
+   dark tint of it, --agent-tint), on the tab, the tag and the cursor. */
+.pane.agent .pane-title,
+.pane.agent:focus-within .pane-title {
+  background: var(--agent-tint);
+  border-top-color: var(--agent);
+}
+.pane.agent .pane-name { color: var(--agent); font-weight: 600; }
+.pane.agent:focus-within { border-color: var(--agent); }
+
+.pane-tag {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: var(--agent);
+  color: #0a0a0a;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+/* A sub-agent whose claude has ended: grey tag; the pane keeps its colour. */
+.pane.ended .pane-tag {
+  background: #2e2e2e;
+  color: #b0b0b0;
 }
 
 .pane-close {

@@ -1,0 +1,8 @@
+<!-- The app icon for 32 pixels and below: the same design as icon.svg, but the
+     ">" is a thick drawn chevron instead of a font glyph, and both shapes are a
+     little larger, so they stay sharp in title bars and small taskbar icons. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+<rect width="512" height="512" rx="96" fill="#0A0A0A"/>
+<polyline points="112,160 236,250 112,340" fill="none" stroke="#EDEDED" stroke-width="56" stroke-linejoin="miter" stroke-linecap="butt"/>
+<rect x="270" y="304" width="140" height="48" fill="#FF5A1F"/>
+</svg>

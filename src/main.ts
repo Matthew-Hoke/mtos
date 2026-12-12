@@ -1,10 +1,11 @@
-// main.ts: the main process. It owns the window, every PowerShell and every
-// sub-agent. The page never touches them itself; it only sends and receives
+// main.ts: the main process. It owns the window and every pane's process:
+// PowerShell for the Proctor and terminals, and for sub-agents a PowerShell
+// that runs claude through .agent-terminal\run-agent.ps1. The page never touches them itself; it only sends and receives
 // messages through the bridge in preload.ts. Every message carries the
 // number of the pane it belongs to.
 
 import { app, BrowserWindow, ipcMain, Menu, type IpcMainEvent } from 'electron';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as pty from '@lydell/node-pty';
@@ -32,6 +33,15 @@ const claudePath = (() => {
   return null;
 })();
 
+// The launcher script for sub-agents. The app keeps its own copy and writes it
+// into the project before every launch, so an edited copy never runs.
+const runAgentSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'run-agent.ps1'));
+const appFolder = path.join(projectRoot, '.agent-terminal');
+
+// What run-agent.ps1 prints (as an invisible escape sequence) when claude has
+// exited: the pane's secret end-nonce and claude's exit code.
+const AGENT_ENDED = /\x1b\]7717;agent-ended;([0-9a-f]{32});(-?\d+|none)\x07/;
+
 type Role = 'proctor' | 'terminal' | 'subagent';
 
 interface Shell {
@@ -41,6 +51,9 @@ interface Shell {
   role: Role;
   key: string; // this pane's secret, given to its process as AGENT_TERMINAL_KEY
   agent?: AgentRequest; // set for sub-agent panes
+  agentRunning: boolean; // true until claude in this pane has exited
+  endNonce?: string; // proves an "agent ended" signal came from run-agent.ps1
+  tail: string; // the end of recent output, to catch a signal split across chunks
 }
 
 let win: BrowserWindow | null = null;
@@ -54,8 +67,9 @@ function createWindow(): void {
     height: 800,
     minWidth: 760,
     minHeight: 460,
-    title: 'Agent Terminal',
-    backgroundColor: '#1e1e1e',
+    title: 'mtos',
+    icon: path.join(__dirname, '..', 'assets', 'icon.ico'), // every size, so the title bar's 16 px one is sharp
+    backgroundColor: '#0a0a0a',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true, // the page and the bridge live in separate worlds
@@ -73,9 +87,12 @@ function sendToPage(channel: string, ...args: unknown[]): void {
   if (win && !win.webContents.isDestroyed()) win.webContents.send(channel, ...args);
 }
 
-// Starts one process (PowerShell or claude) inside a pseudo-terminal sized to
-// its pane's grid. Each gets its own secret key, and is told its role.
-function startProcess(id: number, cols: number, rows: number, role: Role, file: string, args: string[] | string, cwd: string, agent?: AgentRequest): void {
+// Starts one PowerShell inside a pseudo-terminal sized to its pane's grid.
+// Each gets its own secret key, and is told its role.
+function startProcess(
+  id: number, cols: number, rows: number, role: Role, file: string, args: string[] | string, cwd: string,
+  agent?: { request: AgentRequest; env: Record<string, string>; endNonce: string },
+): void {
   const key = randomBytes(16).toString('hex');
   let proc: pty.IPty;
   try {
@@ -84,29 +101,86 @@ function startProcess(id: number, cols: number, rows: number, role: Role, file: 
       cols,
       rows,
       cwd,
-      env: { ...(process.env as Record<string, string>), AGENT_TERMINAL_ROLE: role, AGENT_TERMINAL_KEY: key, AGENT_TERMINAL_PROJECT: projectRoot },
+      env: {
+        ...(process.env as Record<string, string>),
+        AGENT_TERMINAL_ROLE: role,
+        AGENT_TERMINAL_KEY: key,
+        AGENT_TERMINAL_PROJECT: projectRoot,
+        ...agent?.env,
+      },
     });
   } catch (err) {
     sendToPage('shell:output', id, `\r\nCould not start ${path.basename(file)}: ${(err as Error).message}\r\n`);
-    if (agent) writeResult(projectRoot, agent.file, { status: 'ended', name: agent.name, reasons: [(err as Error).message] });
-    return;
+    if (agent) agentEnded(id, agent.request, null, (err as Error).message);
+    return; // the pane stays, showing the error, until you close it
   }
   let markExited!: () => void;
   const exited = new Promise<void>((resolve) => {
     markExited = resolve;
   });
-  shells.set(id, { proc, exited, killed: false, role, key, agent });
+  const shell: Shell = { proc, exited, killed: false, role, key, agent: agent?.request, agentRunning: !!agent, endNonce: agent?.endNonce, tail: '' };
+  shells.set(id, shell);
 
-  // Everything this process prints goes to its pane.
-  proc.onData((data) => sendToPage('shell:output', id, data));
+  // Everything this process prints goes to its pane. In a sub-agent's pane,
+  // also watch for run-agent.ps1's signal that claude has exited.
+  proc.onData((data) => {
+    sendToPage('shell:output', id, data);
+    if (!shell.agentRunning || !shell.agent) return;
+    shell.tail = (shell.tail + data).slice(-512);
+    const signal = AGENT_ENDED.exec(shell.tail);
+    if (signal && signal[1] === shell.endNonce) {
+      shell.agentRunning = false;
+      shell.tail = '';
+      agentEnded(id, shell.agent, signal[2] === 'none' ? null : Number(signal[2]));
+    }
+  });
 
-  proc.onExit(() => {
+  proc.onExit(({ exitCode }) => {
     shells.delete(id);
     markExited();
-    sendToPage('shell:exit', id); // the page removes the pane
-    if (agent) writeResult(projectRoot, agent.file, { status: 'ended', name: agent.name }); // its paths are free again
+    sendToPage('shell:exit', id, exitCode); // the page removes the pane
+    // A sub-agent's pane closed while claude was still running.
+    if (shell.agent && shell.agentRunning) agentEnded(id, shell.agent, null, 'its pane was closed while it was running');
     if (id === PROCTOR_ID) win?.close(); // the Proctor ending closes the window, as in step 1
   });
+}
+
+// A sub-agent's claude has exited: its paths are free again. Its pane stays
+// open as a normal PowerShell until you close it.
+function agentEnded(id: number, request: AgentRequest, exitCode: number | null, reason?: string): void {
+  writeResult(projectRoot, request.file, { status: 'ended', name: request.name, exitCode, ...(reason ? { reasons: [reason] } : {}) });
+  sendToPage('agent:ended', id, exitCode);
+}
+
+// Gets an approved sub-agent ready to start: writes the launcher script and
+// the task file, and returns the PowerShell command and the pane's extras.
+// The task travels only inside the task file, never on a command line here.
+function prepareAgent(request: AgentRequest, claude: string) {
+  const tasksFolder = path.join(appFolder, 'tasks');
+  fs.mkdirSync(tasksFolder, { recursive: true });
+  const script = path.join(appFolder, 'run-agent.ps1');
+  fs.writeFileSync(script, runAgentSource);
+
+  const base = path.basename(request.file, '.json').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 60);
+  const taskFile = path.join(tasksFolder, `${base}-${randomBytes(4).toString('hex')}.json`);
+  const body = Buffer.from(
+    JSON.stringify({ name: request.name, task: request.task, readOnly: request.readOnly, model: request.model }, null, 2) + '\n',
+    'utf8',
+  );
+  fs.writeFileSync(taskFile, body);
+
+  const endNonce = randomBytes(16).toString('hex');
+  return {
+    // -ExecutionPolicy RemoteSigned applies to this one PowerShell only: Windows'
+    // default (Restricted) refuses to run any script file.
+    args: ['-NoLogo', '-NoExit', '-ExecutionPolicy', 'RemoteSigned', '-File', script, '-TaskFile', taskFile],
+    env: {
+      AGENT_TERMINAL_CLAUDE: claude,
+      AGENT_TERMINAL_TASK_SHA256: createHash('sha256').update(body).digest('hex'),
+      AGENT_TERMINAL_END_NONCE: endNonce,
+    },
+    endNonce,
+  };
 }
 
 // Ends one process and waits until it is really gone. Gives up waiting
@@ -156,12 +230,20 @@ ipcMain.on('shell:start-agent', (event, id: unknown, ticket: unknown, cols: unkn
   const request = typeof ticket === 'string' ? approved.get(ticket) : undefined;
   if (!request || !claudePath) return;
   approved.delete(ticket as string);
-  // claude gets its task as one argument, in normal ("manual") permission
-  // mode, which asks you before each edit or command. Read-only sub-agents
-  // also lose Claude Code's file-editing tools.
-  const args = [request.task, '--permission-mode', 'manual'];
-  if (request.readOnly) args.push('--disallowedTools', 'Edit,Write,NotebookEdit');
-  startProcess(id, cols as number, rows as number, 'subagent', claudePath, toWindowsCommandLine(args), request.folder, request);
+  let launch: ReturnType<typeof prepareAgent>;
+  try {
+    launch = prepareAgent(request, claudePath);
+  } catch (err) {
+    sendToPage('shell:output', id, `\r\nCould not prepare the sub-agent: ${(err as Error).message}\r\n`);
+    agentEnded(id, request, null, (err as Error).message);
+    return;
+  }
+  // The arguments are the app's own paths; run-agent.ps1 reads the task itself.
+  startProcess(id, cols as number, rows as number, 'subagent', 'powershell.exe', toWindowsCommandLine(launch.args), request.folder, {
+    request,
+    env: launch.env,
+    endNonce: launch.endNonce,
+  });
 });
 
 ipcMain.on('shell:input', (event, id: unknown, data: unknown) => {
@@ -179,9 +261,15 @@ ipcMain.on('shell:resize', (event, id: unknown, cols: unknown, rows: unknown) =>
   }
 });
 
+// The page sends this when a pane's close button is clicked.
 ipcMain.on('shell:kill', (event, id: unknown) => {
   if (fromOurWindow(event) && isPaneId(id)) killShell(id);
 });
+
+// Windows groups the app's window under this ID, the same one the mtos
+// shortcut carries (scripts/make-shortcut.cjs), so the taskbar shows the mtos
+// icon and name, and a pinned shortcut reopens the app.
+app.setAppUserModelId('mtos.agent-terminal');
 
 app.whenReady().then(() => {
   // No menu bar. Its shortcuts (Ctrl+C, Ctrl+V, Ctrl+A, Ctrl+R, Ctrl+W...)
@@ -195,12 +283,15 @@ app.whenReady().then(() => {
     claudePath,
     getWindow: () => win,
     keyOwner: (key) => [...shells.values()].find((shell) => shell.key === key)?.role,
-    runningAgents: () => [...[...shells.values()].flatMap((shell) => (shell.agent ? [shell.agent] : [])), ...approved.values()],
+    runningAgents: () => [
+      ...[...shells.values()].flatMap((shell) => (shell.agent && shell.agentRunning ? [shell.agent] : [])),
+      ...approved.values(),
+    ],
     hasRoomForPane: () => shells.size - (shells.has(PROCTOR_ID) ? 1 : 0) + approved.size < MAX_SIDE_PANES,
     openAgent: (request) => {
       const ticket = randomBytes(16).toString('hex');
       approved.set(ticket, request);
-      sendToPage('agent:open', { ticket, name: request.name, readOnly: request.readOnly });
+      sendToPage('agent:open', { ticket, name: request.name, readOnly: request.readOnly, model: request.model });
     },
   });
 });
@@ -211,7 +302,8 @@ app.on('window-all-closed', () => {
 });
 
 // ...but the app holds the door until every process is gone, so no
-// powershell.exe or claude.exe is left behind in Task Manager.
+// powershell.exe or claude.exe is left behind in Task Manager. (Ending a
+// pane's pseudo-terminal also ends everything running in it, such as claude.)
 app.on('will-quit', (event) => {
   if (quitting || shells.size === 0) return;
   quitting = true;

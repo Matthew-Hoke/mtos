@@ -1,10 +1,17 @@
 // preload.ts: the bridge between the window and the main process.
-// It runs just before the page loads and hands the page exactly eight
+// It runs just before the page loads and hands the page exactly nine
 // functions, as window.shells. Because contextIsolation is on, the page gets
 // nothing else: no Node, no Electron, no file access.
 // Every function takes the pane number, so one bridge serves every pane.
 
 import { contextBridge, ipcRenderer } from 'electron';
+
+interface ApprovedAgent {
+  ticket: string;
+  name: string;
+  readOnly: boolean;
+  model: string | null;
+}
 
 contextBridge.exposeInMainWorld('shells', {
   // Start a PowerShell for pane `id` at this grid size.
@@ -35,7 +42,13 @@ contextBridge.exposeInMainWorld('shells', {
   },
 
   // Run `callback` when you have approved a sub-agent and it needs a pane.
-  onAgentApproved: (callback: (agent: { ticket: string; name: string; readOnly: boolean }) => void) => {
-    ipcRenderer.on('agent:open', (_event, agent: { ticket: string; name: string; readOnly: boolean }) => callback(agent));
+  onAgentApproved: (callback: (agent: ApprovedAgent) => void) => {
+    ipcRenderer.on('agent:open', (_event, agent: ApprovedAgent) => callback(agent));
+  },
+
+  // Run `callback` when a sub-agent's claude has exited (its pane carries on
+  // as a normal PowerShell). exitCode is null if claude never started.
+  onAgentEnded: (callback: (id: number, exitCode: number | null) => void) => {
+    ipcRenderer.on('agent:ended', (_event, id: number, exitCode: number | null) => callback(id, exitCode));
   },
 });

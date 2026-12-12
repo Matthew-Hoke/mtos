@@ -21,6 +21,7 @@ export interface AgentRequest {
   folder: string; // absolute path, inside the project
   owns: string[]; // absolute paths, inside the project
   readOnly: boolean;
+  model: string | null; // a model name for claude's --model, or null for its default
 }
 
 // Who a key belongs to. Every pane's process gets its own secret key.
@@ -39,6 +40,10 @@ export interface GatekeeperOptions {
 const MAX_AGENTS = 2;
 const MAX_NAME_LENGTH = 40;
 const MAX_TASK_LENGTH = 2000;
+// Control characters could hide terminal escape codes in a pane's title or output.
+const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/;
+const CONTROL_CHARS_EXCEPT_LINES = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/;
+const MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._\[\]-]{0,63}$/;
 
 export function startGatekeeper(opts: GatekeeperOptions): void {
   const requestsDir = path.join(opts.projectRoot, '.agent-terminal', 'requests');
@@ -117,13 +122,21 @@ function checkRequest(opts: GatekeeperOptions, file: string, raw: unknown): { re
   // The fields and their types.
   const name = typeof r.name === 'string' ? r.name.trim() : '';
   if (!name || name.length > MAX_NAME_LENGTH) reasons.push(`"name" must be text, 1 to ${MAX_NAME_LENGTH} characters`);
+  else if (CONTROL_CHARS.test(name)) reasons.push('"name" must not contain control characters');
   const task = typeof r.task === 'string' ? r.task.trim() : '';
   if (!task) reasons.push('"task" must be text and not empty');
   else if (task.length > MAX_TASK_LENGTH) reasons.push(`"task" is longer than ${MAX_TASK_LENGTH} characters`);
   else if (task.startsWith('-')) reasons.push('"task" must not start with "-" (claude would read it as an option)');
-  else if (task.includes('\0')) reasons.push('"task" must not contain NUL characters');
+  else if (CONTROL_CHARS_EXCEPT_LINES.test(task)) reasons.push('"task" must not contain control characters (other than new lines and tabs)');
   if (typeof r.readOnly !== 'boolean') reasons.push('"readOnly" must be true or false');
   const readOnly = r.readOnly === true;
+
+  // An optional model: a plain name such as "opus" or "claude-opus-5-5".
+  let model: string | null = null;
+  if (r.model !== undefined && r.model !== null) {
+    if (typeof r.model === 'string' && MODEL_NAME.test(r.model)) model = r.model;
+    else reasons.push('"model" must be a model name such as "opus" or "claude-sonnet-5-5" (letters, digits, - . _ [ ])');
+  }
 
   // The folder it works in: an existing folder inside the project.
   let folder: string | null = null;
@@ -171,7 +184,7 @@ function checkRequest(opts: GatekeeperOptions, file: string, raw: unknown): { re
   if (!opts.claudePath) reasons.push('claude.exe was not found on PATH');
 
   if (reasons.length > 0 || !folder) return { reasons };
-  return { request: { file, name, task, folder, owns, readOnly }, reasons };
+  return { request: { file, name, task, folder, owns, readOnly, model }, reasons };
 }
 
 // Turns a path from a request into an absolute path and returns it only if it
@@ -227,7 +240,9 @@ async function askToApprove(win: BrowserWindow | null, request: AgentRequest, ro
     message: `The Proctor wants to start a sub-agent: ${request.name}`,
     detail:
       `Task:\n${request.task}\n\n` +
-      `Works in: ${show(root, request.folder)}\n${edits}\n\n` +
+      `Works in: ${show(root, request.folder)}\n` +
+      (request.model ? `Model: ${request.model}\n` : '') +
+      `${edits}\n\n` +
       'It opens in a new pane running Claude Code in normal permission mode, so it asks you before each edit or command.',
     buttons: ['Approve', 'Deny'],
     defaultId: 1, // Enter means Deny, so nothing is approved by accident

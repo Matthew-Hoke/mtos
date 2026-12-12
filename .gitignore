@@ -5,3 +5,6 @@ dist/
 # the Proctor's instructions; everything else in it is scratch work.
 playground/*
 !playground/CLAUDE.md
+
+# Shortcuts hold this PC's own paths; make your own with scripts/make-shortcut.cjs.
+*.lnk

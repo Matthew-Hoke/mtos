@@ -1,0 +1,7 @@
+<!-- The toolbar wordmark: mtos-logo-final-dark.svg cropped to "> mtos" and its
+     cursor bar, on a transparent background. textLength keeps the text as wide
+     as DejaVu Sans Mono draws it, so the bar sits right after it in Consolas too. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="654" height="140" viewBox="270 226 654 140">
+<text x="284.0" y="352" textLength="541.8" lengthAdjust="spacingAndGlyphs" font-family="DejaVu Sans Mono, Consolas, monospace" font-weight="bold" font-size="150" fill="#EDEDED">&gt; mtos</text>
+<rect x="831.8" y="334" width="78.3" height="18" fill="#FF5A1F"/>
+</svg>
