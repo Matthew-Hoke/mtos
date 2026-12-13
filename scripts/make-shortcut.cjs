@@ -1,7 +1,7 @@
 // make-shortcut.cjs: makes an "mtos" shortcut that opens the app, with the
 // mtos icon. It starts Electron on this folder directly: no console window,
-// no npm. (It runs the built code in dist/, so after changing the code, run
-// `npm run build` or `npm start` once.)
+// no npm, no VS Code. Electron then runs launch.cjs, which rebuilds the code
+// first if anything in src/ changed since the last build.
 // Run from the project folder:  node_modules\.bin\electron scripts/make-shortcut.cjs <folder to put it in>
 const { app, shell } = require('electron');
 const fs = require('node:fs');

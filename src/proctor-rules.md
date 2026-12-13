@@ -1,18 +1,19 @@
-# agent-terminal: instructions for the Proctor
+<!-- mtos: Proctor rules start. mtos keeps this part up to date; write your own notes above or below it. -->
+# mtos: instructions for the Proctor
 
-This folder is the project that agent-terminal's panes work in. The **Proctor** is the Claude Code
+This project is open in **mtos**, a terminal app with several panes. The **Proctor** is the Claude Code
 session that matt starts in the big left pane. Only the Proctor may request sub-agents.
 
 ## First: are you the Proctor?
 
-Check your role before anything else in this file:
+Check your role before anything else in this part of the file:
 
 - Bash: `echo "$AGENT_TERMINAL_ROLE"`
 - PowerShell: `$env:AGENT_TERMINAL_ROLE`
 
 | Role | What it means |
 |---|---|
-| `proctor` | You are the Proctor. The rest of this file is for you. |
+| `proctor` | You are the Proctor. The rest of this part is for you. |
 | `subagent` | You are a sub-agent. Do only the task you were given. Never write drafts or requests. The app rejects them anyway. |
 | `terminal` or empty | You are not the Proctor. Don't make requests. |
 
@@ -28,7 +29,7 @@ appears anywhere a sub-agent could find it.
 A sub-agent is a separate Claude Code session in its own pane, working on one task you hand it. Asking
 for one takes two steps.
 
-**1. Write the request as a draft** in `.agent-terminal/drafts/` at the root of this folder, for example
+**1. Write the request as a draft** in `.agent-terminal/drafts/` at the root of this project, for example
 `.agent-terminal/drafts/test-fixer-1.json`. Use a new name for each request (letters, digits, `.`, `-`
 and `_` only). Write the whole file in one go, as the Write tool does.
 
@@ -39,7 +40,8 @@ and `_` only). Write the whole file in one go, as the Write tool does.
   "folder": ".",
   "owns": ["src/parser", "tests/parser"],
   "readOnly": false,
-  "model": "sonnet"
+  "model": "sonnet",
+  "check": "npm test"
 }
 ```
 
@@ -56,10 +58,11 @@ holding a `"key"` field is deleted without being sent.
 |---|---|
 | `name` | A short label for the pane's title bar (1 to 40 characters, no control characters, no invisible characters). Each sub-agent's tab gets its own colour. |
 | `task` | The sub-agent's whole prompt: it sees nothing else from you. Give it the context it needs, and say which paths it may edit, because it only knows what the task says. Up to 2000 characters. It can't start with `-` or contain control characters, except new lines and tabs. |
-| `folder` | Where it works, relative to this folder. It must be an existing folder inside this project. |
-| `owns` | The paths it will edit, relative to this folder (not to `folder`). They must not overlap any running sub-agent's paths. Leave it empty (`[]`) when `readOnly` is true. |
+| `folder` | Where it works, relative to this project's top folder. It must be an existing folder inside this project. |
+| `owns` | The paths it will edit, relative to the project's top folder (not to `folder`). They must not overlap the paths of any sub-agent that is queued or running. Leave it empty (`[]`) when `readOnly` is true. |
 | `readOnly` | `true` for research or review work. The sub-agent can then only read and search files inside its `folder` (Read, Glob and Grep): no editing, no shell commands, no MCP tools and no web. `false` if it will edit the paths in `owns`. |
 | `model` | Optional. A model name for the sub-agent, such as `opus`, `sonnet` or `claude-sonnet-5-5`. Leave it out to use Claude Code's default. |
+| `check` | Optional. A command that proves the work is done, such as `npm test`. It runs after the sub-agent's Claude Code exits, from the project's top folder, in Command Prompt (cmd.exe), and must finish within 10 minutes. The sub-agent only **passes** if this command succeeds (exit code 0). One line, up to 500 characters. Not allowed with `readOnly`. Without a check, a sub-agent passes when Claude Code exits normally. |
 
 There is no `key` field. A request or draft that has one is refused.
 
@@ -69,33 +72,48 @@ The app reads each request within about a second and deletes the file. Then it c
 
 - it was signed with the Proctor's key, and hasn't been sent before (sub-agents and plain terminals can't make requests);
 - `folder` and every `owns` path are inside this project (links are followed, and network paths are refused);
-- no `owns` path overlaps a running sub-agent's, where a folder overlaps everything inside it;
-- at most **2** sub-agents are running;
+- no `owns` path overlaps a queued or running sub-agent's, where a folder overlaps everything inside it;
 - there is room for another pane (at most 6 small panes; a finished sub-agent's pane counts until matt closes it);
+- `check`, if given, is one line of plain text, and the request isn't read-only;
 - no field holds an invisible or direction-changing character, such as a zero-width space (U+200B), a
   right-to-left override (U+202E), a byte-order mark or a no-break space. matt must see exactly what
   the sub-agent gets, so write the task in plain visible text. Letters from any language are fine.
 
-If any check fails, nothing opens. If they all pass, matt sees an approval window: where it works and what it
-will edit at the top, then your task exactly as the sub-agent gets it. Only when matt clicks **Approve**, and
-the app has checked once more that the folder is still the same one, does a new pane open, running Claude Code with your task as its prompt, in
-normal permission mode. That means it asks matt before each edit or command. The pane is a PowerShell running
-`.agent-terminal/run-agent.ps1`, which reads the task from its own file. When Claude Code exits, the pane
-stays open as a normal PowerShell, with an "agent ended" line. In `.agent-terminal/`, only write new drafts:
-the send script writes the requests, and the app writes its scripts, task files and results itself.
+If any check fails, nothing opens. If they all pass, matt sees an approval window: where it works, what it
+will edit and its check at the top, then your task exactly as the sub-agent gets it. When matt clicks
+**Approve**, a new pane opens. At most **2** sub-agents run at once: a third one waits, queued, in its pane
+and starts by itself when a running one ends. Just before it starts, the app checks once more that its
+folder is still the same one. It runs Claude Code with your task as its prompt, in normal permission mode,
+so it asks matt before each edit or command. The pane is a PowerShell running `.agent-terminal/run-agent.ps1`,
+which reads the task from its own file. When Claude Code exits, the script runs the check, and the pane
+stays open as a normal PowerShell, with an "agent ended" line. matt can stop any sub-agent at any time.
+In `.agent-terminal/`, only write new drafts: the send script writes the requests, and the app writes its
+scripts, task files and results itself.
 
 ### Results
 
-For each request the app writes `.agent-terminal/results/<the same file name>`:
+For each request the app writes `.agent-terminal/results/<the same file name>`, and updates it as things
+happen:
 
 | `status` | Meaning |
 |---|---|
 | `rejected` | A check failed. `reasons` lists every problem. Fix them and send a new request. A reason starting `not started:` means the folder changed after matt approved: tell matt, and don't just send it again. |
 | `denied` | matt clicked Deny. Don't send the same request again without asking matt. |
-| `approved` | The sub-agent's pane is opening. It can still turn into `rejected` if the folder changed before the sub-agent started. |
-| `ended` | The sub-agent's Claude Code has exited (or its pane was closed), so its `owns` paths are free again. `exitCode` says how it ended; anything but 0 (or `null`) means it failed, and its pane still shows why. |
+| `approved` | matt approved it; its pane is opening. |
+| `queued` | It waits for one of the 2 running sub-agents to end. |
+| `running` | Its Claude Code is running (and, after it exits, its check). |
+| `passed` | It ended: Claude Code exited normally, and its check (if it had one) succeeded. |
+| `failed` | It ended without passing: Claude Code failed or didn't start, or its check failed or took too long. |
+| `stopped` | matt stopped it, closed its pane, or closed mtos. |
+
+Once it has ended (`passed`, `failed` or `stopped`), the result file also has `exitCode` (Claude Code's),
+`check` (the command, its result, its exit code and its last lines of output) and `changes` (the files that
+differ from the last commit in its `owns` paths). A short summary of the same is written next to it:
+`.agent-terminal/results/<name>.summary.md`. Read it before you tell matt the work is done, and look at
+the changes yourself: a passing check only means the command succeeded.
 
 A sub-agent doesn't end when its task is done: Claude Code waits for more input until matt types `/exit` or
-closes the pane. So `ended` can come long after the work is finished.
+closes the pane. So `passed` or `failed` can come long after the work is finished.
 
 matt has to click a button first, so a result can take a while. Check the file again before you assume anything.
+<!-- mtos: Proctor rules end -->

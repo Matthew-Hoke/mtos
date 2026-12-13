@@ -1,10 +1,9 @@
 node_modules/
 dist/
 
-# The playground is where the Proctor and its sub-agents work. Keep only
-# the Proctor's instructions; everything else in it is scratch work.
-playground/*
-!playground/CLAUDE.md
+# The playground holds trial copies of projects to open in mtos (each one
+# its own git repository). None of it belongs to mtos itself.
+playground/
 
 # Shortcuts hold this PC's own paths; make your own with scripts/make-shortcut.cjs.
 *.lnk

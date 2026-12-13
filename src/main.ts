@@ -1,48 +1,74 @@
 // main.ts: the main process. It owns the window and every pane's process:
 // PowerShell for the Proctor and terminals, and for sub-agents a PowerShell
-// that runs claude through .agent-terminal\run-agent.ps1. The page never touches them itself; it only sends and receives
-// messages through the bridge in preload.ts. Every message carries the
-// number of the pane it belongs to.
+// that runs claude through .agent-terminal\run-agent.ps1. The page never
+// touches them itself; it only sends and receives messages through the bridge
+// in preload.ts. Every message carries the number of the pane it belongs to.
+//
+// mtos starts in your home folder, with sub-agents off. The Projects page (the
+// house in the toolbar) opens a project (projects.ts): from then on the
+// Proctor and new panes work in it, and the Proctor may ask for sub-agents.
+// main.ts follows each sub-agent from approval to the end: queued, running,
+// then passed, failed or stopped, with a summary for the Proctor (summary.ts).
+// The same page lists your GitHub repos and uploads the open project
+// (github.ts); every push or new repository is confirmed here first.
 
-import { app, BrowserWindow, ipcMain, Menu, shell, type IpcMainEvent } from 'electron';
+import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, shell, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron';
+import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import * as pty from '@lydell/node-pty';
 import { toWindowsCommandLine } from './commandline';
 import { tellNotStarted } from './approval';
+import { findOnPath } from './git';
+import {
+  cloneFolderName, cloneRepo, createRepo, findGh, ghLogin, isFullName, lastLines, listRepos, pushBranch, pushTarget, redactUrl,
+  repoNameProblem, repoState, repoVisibility, suggestRepoName, visibilityLabel, INSTALL_GH, SIGN_IN_GH,
+} from './github';
+import { applyRules, excludeAppFolder, initRepo, inspectProject, loadRecents, rememberProject } from './projects';
 import { folderStillTheSame, startGatekeeper, writeResult, type AgentRequest } from './requests';
+import { changesIn, plainTail, writeSummary, type Changes } from './summary';
+import { DEFAULT_APPROVE_KEY, DEFAULTS, keyComboProblem, loadSettings, saveSettings, type Settings } from './settings';
 
 // Pane 1 is the Proctor. When its PowerShell ends, the window closes.
 const PROCTOR_ID = 1;
 const MAX_SIDE_PANES = 6; // the same limit as in renderer.ts
+const MAX_RUNNING = 2; // sub-agents running at once; more wait in a queue
+const APP_DIR = path.join(__dirname, '..');
+const ICON = path.join(APP_DIR, 'assets', 'icon.ico');
+const APP_ID = 'mtos.agent-terminal'; // the same ID the desktop shortcut carries (scripts/make-shortcut.cjs)
+// How long a sub-agent's check may run. (MTOS_CHECK_TIMEOUT_SECONDS shortens it, for the tests.)
+const CHECK_TIMEOUT_SECONDS = Number(process.env.MTOS_CHECK_TIMEOUT_SECONDS) > 0 ? Number(process.env.MTOS_CHECK_TIMEOUT_SECONDS) : 600;
 
-// The project: the folder the Proctor and its sub-agents work in.
-const projectRoot = (() => {
-  const dir = path.join(__dirname, '..', 'playground');
-  fs.mkdirSync(dir, { recursive: true });
-  return fs.realpathSync.native(dir);
-})();
+// The project: the folder the Proctor and its sub-agents work in. It is null
+// until you open one on the Projects page; until then every pane starts in
+// your home folder and sub-agents are off. A project can also be given when
+// mtos starts, with --project=<folder> or MTOS_PROJECT.
+let projectRoot: string | null = null;
+let stopWatching: (() => void) | null = null; // stops the current project's gatekeeper
+const homeFolder = () => os.homedir();
+const settingsFile = () => path.join(app.getPath('userData'), 'settings.json');
+// How long a command question must have been on screen before the approve
+// keys answer it (tests may change it; never under 200 ms).
+const APPROVE_SETTLE_MS = Math.min(Math.max(Number(process.env.MTOS_APPROVE_SETTLE_MS) || 600, 200), 10000);
+const presetProject = process.env.MTOS_PROJECT || process.argv.find((a) => a.startsWith('--project='))?.slice('--project='.length) || null;
+const recentFile = () => path.join(app.getPath('userData'), 'recent-projects.json');
+const rulesText = () => fs.readFileSync(path.join(APP_DIR, 'src', 'proctor-rules.md'), 'utf8');
 
-// claude.exe on PATH. Only a real .exe counts: a claude.cmd would be run
-// through cmd.exe, which treats characters like & and | as commands.
-const claudePath = (() => {
-  for (const dir of (process.env.PATH ?? '').split(path.delimiter)) {
-    const candidate = dir && path.join(dir, 'claude.exe');
-    if (candidate && fs.existsSync(candidate)) return candidate;
-  }
-  return null;
-})();
+// claude.exe and git.exe on PATH. Only a real .exe counts: a claude.cmd
+// would be run through cmd.exe, which treats characters like & and | as commands.
+const claudePath = findOnPath('claude.exe');
+const gitPath = findOnPath('git.exe');
 
 // The launcher script for sub-agents. The app keeps its own copy and writes it
 // into the project before every launch, so an edited copy never runs.
-const runAgentSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'run-agent.ps1'));
-const appFolder = path.join(projectRoot, '.agent-terminal');
+const runAgentSource = fs.readFileSync(path.join(APP_DIR, 'src', 'run-agent.ps1'));
 
 // The script the Proctor runs to send a request (it signs it with the
 // Proctor's key). It stays in the app's own folder, outside the project, so
 // no sub-agent working in the project can quietly change it.
-const sendRequestScript = path.join(__dirname, '..', 'src', 'send-request.ps1');
+const sendRequestScript = path.join(APP_DIR, 'src', 'send-request.ps1');
 
 // Links from terminal output open in your own browser, and only web links.
 function isWebLink(url: string): boolean {
@@ -54,9 +80,13 @@ function isWebLink(url: string): boolean {
   }
 }
 
-// What run-agent.ps1 prints (as an invisible escape sequence) when claude has
-// exited: the pane's secret end-nonce and claude's exit code.
-const AGENT_ENDED = /\x1b\]7717;agent-ended;([0-9a-f]{32});(-?\d+|none|folder-changed)\x07/;
+// What run-agent.ps1 prints (as invisible escape sequences), each carrying the
+// pane's secret end-nonce, so nothing else can fake them:
+//  - check-start: the check begins (its output is kept for the summary);
+//  - agent-ended: claude's exit code (or none / folder-changed) and the check's
+//    result: none, skipped, passed, failed:<code>, timeout or error.
+const CHECK_START = /\x1b\]7717;check-start;([0-9a-f]{32})\x07/g;
+const AGENT_ENDED = /\x1b\]7717;agent-ended;([0-9a-f]{32});(-?\d+|none|folder-changed)(?:;(none|skipped|passed|failed:-?\d+|timeout|error))?\x07/g;
 
 type Role = 'proctor' | 'terminal' | 'subagent';
 
@@ -66,16 +96,43 @@ interface Shell {
   killed: boolean;
   role: Role;
   key: string; // this pane's secret, given to its process as AGENT_TERMINAL_KEY
-  agent?: AgentRequest; // set for sub-agent panes
-  agentRunning: boolean; // true until claude in this pane has exited
-  endNonce?: string; // proves an "agent ended" signal came from run-agent.ps1
+  agentRunning: boolean; // a sub-agent pane: true until run-agent.ps1 says it ended
+  endNonce?: string; // proves a signal came from run-agent.ps1
   tail: string; // the end of recent output, to catch a signal split across chunks
+  checking: boolean; // its check is running
+  checkOutput: string; // what the check printed (the last 64 KB)
+  replaced?: boolean; // the Proctor's old PowerShell, ended to restart it in a new project
 }
+
+// A sub-agent's pane, from approval until you close it. Its status:
+//   queued    waiting for one of the running sub-agents to end
+//   starting  being started (a moment)
+//   running   claude, then its check, are running
+//   passed / failed / stopped   it has ended
+type AgentStatus = 'queued' | 'starting' | 'running' | 'passed' | 'failed' | 'stopped';
+type StopReason = 'stop' | 'closed' | 'quit' | 'switch' | 'mode';
+
+interface AgentPane {
+  request: AgentRequest;
+  root: string; // its project (another may be opened while it runs; it is stopped first)
+  status: AgentStatus;
+  cols: number;
+  rows: number;
+  before: Changes | null; // its paths when it started
+  started: string | null;
+  stopping: StopReason | null;
+}
+
+const isActive = (a: AgentPane) => a.status === 'queued' || a.status === 'starting' || a.status === 'running';
 
 let win: BrowserWindow | null = null;
 const shells = new Map<number, Shell>(); // pane number -> its process
-const approved = new Map<string, AgentRequest>(); // ticket -> approved sub-agent whose pane is opening
+const approved = new Map<string, { request: AgentRequest; root: string }>(); // ticket -> approved sub-agent whose pane is opening
+const agentPanes = new Map<number, AgentPane>(); // pane number -> its sub-agent
+const queue: number[] = []; // queued sub-agents' panes, first come first started
 let quitting = false;
+let opening = false;
+let githubBusy = false; // one clone, push or new repository at a time
 
 function createWindow(): void {
   win = new BrowserWindow({
@@ -84,7 +141,7 @@ function createWindow(): void {
     minWidth: 760,
     minHeight: 460,
     title: 'mtos',
-    icon: path.join(__dirname, '..', 'assets', 'icon.ico'), // every size, so the title bar's 16 px one is sharp
+    icon: ICON, // every size, so the title bar's 16 px one is sharp
     backgroundColor: '#0a0a0a',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -93,11 +150,57 @@ function createWindow(): void {
       sandbox: true,
     },
   });
-  win.loadFile(path.join(__dirname, '..', 'src', 'index.html'));
+  // The taskbar button: the mtos icon and name, however mtos was started, and
+  // pinning it to the taskbar pins mtos (not Electron).
+  win.setAppDetails({
+    appId: APP_ID,
+    appIconPath: ICON,
+    appIconIndex: 0,
+    relaunchCommand: `"${process.execPath}" "${APP_DIR}"`,
+    relaunchDisplayName: 'mtos',
+  });
+  win.loadFile(path.join(APP_DIR, 'src', 'index.html'));
   win.on('closed', () => {
     win = null;
   });
+  applyPin();
+  // Windows can drop "on top" when a window is minimized and brought back, so
+  // it is set again each time.
+  win.on('restore', applyPin);
+  win.on('show', applyPin);
 }
+
+// ---- Settings: the pin, and the keys that approve a command --------------------
+//
+// renderer.ts shows them on the Settings page and does the approving itself
+// (it has the screens). main.ts keeps them, saves them, keeps the window on
+// top, and, when the keys should work anywhere, asks Windows for them.
+
+let settings: Settings = { ...DEFAULTS };
+let approveKeyActive = false; // Windows gave mtos the keys (only when they work anywhere)
+
+// Pinned: mtos stays on top of every other window, even the taskbar, whatever
+// you click. ("screen-saver" is the level that stays above the taskbar on
+// Windows; the lower ones tuck under it.)
+function applyPin(): void {
+  if (win && !win.isDestroyed()) win.setAlwaysOnTop(settings.pinned, 'screen-saver');
+}
+
+// When the keys should work in every program, Windows has to hand them to
+// mtos; another program may already have them. Returns false then.
+function registerApproveKey(next: Settings): boolean {
+  globalShortcut.unregisterAll();
+  approveKeyActive = false;
+  if (!next.approveAnywhere || !next.approveKey) return true;
+  try {
+    approveKeyActive = globalShortcut.register(next.approveKey, () => sendToPage('approve:key'));
+  } catch {
+    approveKeyActive = false;
+  }
+  return approveKeyActive;
+}
+
+const settingsView = () => ({ ...settings, approveKeyActive, defaultApproveKey: DEFAULT_APPROVE_KEY, settleMs: APPROVE_SETTLE_MS });
 
 // The window only ever shows mtos's own page. Every web page Electron makes
 // (the window, and anything that tries to open another) gets three rules:
@@ -121,12 +224,21 @@ function sendToPage(channel: string, ...args: unknown[]): void {
 }
 
 // Starts one PowerShell inside a pseudo-terminal sized to its pane's grid.
-// Each gets its own secret key, and is told its role.
+// Each gets its own secret key, and is told its role. Returns false if it
+// couldn't start (the pane then shows why).
 function startProcess(
   id: number, cols: number, rows: number, role: Role, file: string, args: string[] | string, cwd: string,
-  agent?: { request: AgentRequest; env: Record<string, string>; endNonce: string },
-): void {
+  agent?: { env: Record<string, string>; endNonce: string; root: string },
+  extraEnv: Record<string, string> = {},
+): boolean {
   const key = randomBytes(16).toString('hex');
+  // mtos's own variables are set here, never inherited (mtos itself might have
+  // been started from an mtos pane). AGENT_TERMINAL_PROJECT is there only once
+  // a project is open: without it, the send script says to open one.
+  const env: Record<string, string> = {};
+  for (const [name, value] of Object.entries(process.env)) {
+    if (value !== undefined && !/^AGENT_TERMINAL_/i.test(name)) env[name] = value;
+  }
   let proc: pty.IPty;
   try {
     proc = pty.spawn(file, args, {
@@ -135,72 +247,281 @@ function startProcess(
       rows,
       cwd,
       env: {
-        ...(process.env as Record<string, string>),
+        ...env,
         AGENT_TERMINAL_ROLE: role,
         AGENT_TERMINAL_KEY: key,
-        AGENT_TERMINAL_PROJECT: projectRoot,
+        ...(agent?.root ?? projectRoot ? { AGENT_TERMINAL_PROJECT: (agent?.root ?? projectRoot)! } : {}),
         ...(role === 'proctor' ? { AGENT_TERMINAL_SEND: sendRequestScript } : {}),
         ...agent?.env,
+        ...extraEnv,
       },
     });
   } catch (err) {
     sendToPage('shell:output', id, `\r\nCould not start ${path.basename(file)}: ${(err as Error).message}\r\n`);
-    if (agent) agentEnded(id, agent.request, null, (err as Error).message);
-    return; // the pane stays, showing the error, until you close it
+    return false; // the pane stays, showing the error, until you close it
   }
   let markExited!: () => void;
   const exited = new Promise<void>((resolve) => {
     markExited = resolve;
   });
-  const shell: Shell = { proc, exited, killed: false, role, key, agent: agent?.request, agentRunning: !!agent, endNonce: agent?.endNonce, tail: '' };
-  shells.set(id, shell);
+  const sh: Shell = {
+    proc, exited, killed: false, role, key, agentRunning: !!agent, endNonce: agent?.endNonce, tail: '', checking: false, checkOutput: '',
+  };
+  shells.set(id, sh);
 
   // Everything this process prints goes to its pane. In a sub-agent's pane,
-  // also watch for run-agent.ps1's signal that claude has exited.
+  // also watch for run-agent.ps1's signals.
   proc.onData((data) => {
     sendToPage('shell:output', id, data);
-    if (!shell.agentRunning || !shell.agent) return;
-    shell.tail = (shell.tail + data).slice(-512);
-    const signal = AGENT_ENDED.exec(shell.tail);
-    if (signal && signal[1] === shell.endNonce) {
-      shell.agentRunning = false;
-      shell.tail = '';
-      if (signal[2] === 'folder-changed') notStartedAtLastLook(id, shell.agent);
-      else agentEnded(id, shell.agent, signal[2] === 'none' ? null : Number(signal[2]));
-    }
+    if (sh.agentRunning) watchSignals(id, sh, data);
   });
 
   proc.onExit(({ exitCode }) => {
-    shells.delete(id);
+    if (shells.get(id) === sh) shells.delete(id);
     markExited();
-    sendToPage('shell:exit', id, exitCode); // the page removes the pane
-    // A sub-agent's pane closed while claude was still running.
-    if (shell.agent && shell.agentRunning) agentEnded(id, shell.agent, null, 'its pane was closed while it was running');
+    if (sh.replaced) return; // the Proctor moving to a new project: its pane stays
+    // The page removes the pane, except a sub-agent's that was stopped or is
+    // still running: that one stays until you close it, so you can read it.
+    sendToPage('shell:exit', id, exitCode);
+    const a = agentPanes.get(id);
+    if (a && a.status === 'running' && !a.stopping) {
+      // Its PowerShell ended while it was still running, and not because you stopped it.
+      sendToPage('shell:output', id, '\r\n\x1b[90m-- its PowerShell ended while the sub-agent was running. Click × to close the pane. --\x1b[0m\r\n');
+      void finishAgent(id, { exitCode: null, check: null, reason: 'its PowerShell ended while it was running' });
+    } else if (a && (a.status === 'passed' || a.status === 'failed')) {
+      agentPanes.delete(id); // you typed exit in a finished sub-agent's pane: the page closes it
+    }
     if (id === PROCTOR_ID) win?.close(); // the Proctor ending closes the window, as in step 1
   });
+  return true;
 }
 
-// A sub-agent's claude has exited: its paths are free again. Its pane stays
-// open as a normal PowerShell until you close it.
-function agentEnded(id: number, request: AgentRequest, exitCode: number | null, reason?: string): void {
-  writeResult(projectRoot, request.file, { status: 'ended', name: request.name, exitCode, ...(reason ? { reasons: [reason] } : {}) });
-  sendToPage('agent:ended', id, exitCode);
+// Reads run-agent.ps1's signals from a sub-agent pane's output.
+function watchSignals(id: number, sh: Shell, data: string): void {
+  if (sh.checking) sh.checkOutput = (sh.checkOutput + data).slice(-65536);
+  sh.tail = (sh.tail + data).slice(-1024);
+  if (!sh.checking) {
+    for (const m of sh.tail.matchAll(CHECK_START)) {
+      if (m[1] !== sh.endNonce) continue;
+      sh.checking = true;
+      sh.checkOutput = sh.tail.slice(m.index! + m[0].length);
+      break;
+    }
+  }
+  for (const m of sh.tail.matchAll(AGENT_ENDED)) {
+    if (m[1] !== sh.endNonce) continue;
+    sh.agentRunning = false;
+    if (sh.checking) {
+      const cut = sh.checkOutput.lastIndexOf(m[0]);
+      if (cut >= 0) sh.checkOutput = sh.checkOutput.slice(0, cut);
+    }
+    sh.checking = false;
+    sh.tail = '';
+    if (m[2] === 'folder-changed') notStartedAtLastLook(id);
+    else void finishAgent(id, { exitCode: m[2] === 'none' ? null : Number(m[2]), check: m[3] ?? 'none', output: sh.checkOutput });
+    return;
+  }
+}
+
+// ---- Sub-agents: queue, start, end, stop -------------------------------------------
+
+const runningCount = () => [...agentPanes.values()].filter((a) => a.status === 'starting' || a.status === 'running').length;
+
+function setStatus(id: number, a: AgentPane, status: AgentStatus): void {
+  a.status = status;
+  if (status !== 'starting') sendToPage('agent:status', id, status);
+  if (status === 'queued' || status === 'running') writeResult(a.root, a.request.file, { status, name: a.request.name });
+}
+
+// Starts queued sub-agents while fewer than MAX_RUNNING are running.
+function startNextQueued(): void {
+  while (!quitting && runningCount() < MAX_RUNNING && queue.length > 0) void launchAgent(queue.shift()!);
+}
+
+// Starts one sub-agent: notes the state of its paths, looks at its folder one
+// last time, writes its launcher and task file, and starts its PowerShell.
+async function launchAgent(id: number): Promise<void> {
+  const a = agentPanes.get(id);
+  if (!a || a.status !== 'queued' || !claudePath) return;
+  setStatus(id, a, 'starting');
+  a.before = await changesIn(gitPath, a.root, a.request.owns);
+  if (a.stopping) return; // stopped while it was being started: stopAgent() writes the result
+
+  // The last look at its folder, right before it starts: it must still be the
+  // same real folder, inside the project (see folderStillTheSame). If not,
+  // nothing runs, and the pane the page made for it goes away.
+  const changed = folderStillTheSame(a.root, a.request);
+  if (changed) {
+    agentPanes.delete(id);
+    writeResult(a.root, a.request.file, { status: 'rejected', name: a.request.name, reasons: [`not started: ${changed}`] });
+    sendToPage('shell:exit', id, null);
+    tellNotStarted(win, a.request.name, changed);
+    startNextQueued();
+    return;
+  }
+  let launch: ReturnType<typeof prepareAgent>;
+  try {
+    launch = prepareAgent(a.request, claudePath, a.root);
+  } catch (err) {
+    sendToPage('shell:output', id, `\r\nCould not prepare the sub-agent: ${(err as Error).message}\r\n`);
+    a.status = 'running';
+    void finishAgent(id, { exitCode: null, check: null, reason: (err as Error).message });
+    return;
+  }
+  a.started = new Date().toISOString();
+  // The arguments are the app's own paths; run-agent.ps1 reads the task itself.
+  // It starts in the folder's real path, just checked.
+  const ok = startProcess(id, a.cols, a.rows, 'subagent', 'powershell.exe', toWindowsCommandLine(launch.args), a.request.folder, {
+    env: launch.env,
+    endNonce: launch.endNonce,
+    root: a.root,
+  });
+  setStatus(id, a, 'running');
+  if (!ok) void finishAgent(id, { exitCode: null, check: null, reason: 'its PowerShell could not start' });
+}
+
+interface Outcome {
+  exitCode: number | null; // claude's, or null if it never ran or never exited by itself
+  check: string | null; // run-agent.ps1's check result ('stopped' if you stopped it mid-run), or null
+  output?: string; // what the check printed
+  reason?: string; // why it failed, if it wasn't claude or the check
+  stopped?: StopReason;
+}
+
+const STOP_WHY: Record<StopReason, string> = {
+  stop: 'you stopped it',
+  closed: 'its pane was closed while it was running',
+  quit: 'mtos was closed while it was running',
+  switch: 'another project was opened while it was running',
+  mode: 'Terminal mode was turned on while it was running',
+};
+
+// A sub-agent has ended: decides passed, failed or stopped, tells the page,
+// starts the next queued one, and writes the result and the summary.
+async function finishAgent(id: number, o: Outcome): Promise<void> {
+  const a = agentPanes.get(id);
+  if (!a || (!isActive(a) && !(o.stopped && a.status === 'stopped'))) return;
+  const root = a.root;
+  const req = a.request;
+  const checkFailed = o.check && /^failed:/.test(o.check) ? Number(o.check.slice('failed:'.length)) : null;
+  let status: 'passed' | 'failed' | 'stopped';
+  let why: string;
+  if (o.stopped) {
+    status = 'stopped';
+    why = STOP_WHY[o.stopped];
+  } else if (o.exitCode === null) {
+    status = 'failed';
+    why = o.reason ?? 'Claude Code did not start';
+  } else if (o.exitCode !== 0) {
+    status = 'failed';
+    why = `Claude Code exited with code ${o.exitCode}`;
+  } else if (!req.check) {
+    status = 'passed';
+    why = 'Claude Code exited normally (it had no check)';
+  } else if (o.check === 'passed') {
+    status = 'passed';
+    why = 'Claude Code exited normally and its check succeeded';
+  } else {
+    status = 'failed';
+    why = o.check === 'timeout' ? `its check took longer than ${CHECK_TIMEOUT_SECONDS} seconds and was stopped`
+      : checkFailed !== null ? `its check failed (exit code ${checkFailed})` : o.check === 'error' ? 'its check could not be run' : 'its check did not run';
+  }
+  if (a.status !== 'stopped') {
+    a.status = status;
+    sendToPage('agent:status', id, status);
+  }
+  startNextQueued();
+
+  // The check, in words.
+  const checkResult = !req.check ? null : o.stopped ? (o.check === 'stopped' ? 'stopped while it ran' : 'not run (stopped)')
+    : o.check === 'passed' ? 'passed' : o.check === 'timeout' ? 'timed out' : checkFailed !== null ? 'failed' : o.check === 'error' ? 'could not be run'
+      : o.check === 'skipped' || o.exitCode !== 0 ? 'skipped (Claude Code did not exit normally)' : 'not run';
+  const check = req.check
+    ? { command: req.check, result: checkResult!, exitCode: o.check === 'passed' ? 0 : checkFailed, output: plainTail(o.output ?? '') }
+    : null;
+
+  const after = await changesIn(gitPath, root, req.owns);
+  const ended = new Date().toISOString();
+  const shown = req.owns.map((p) => path.relative(root, p).split(path.sep).join('/') || '.');
+  const summary = writeSummary(root, req.file, {
+    name: req.name, status, why, exitCode: o.exitCode, check, readOnly: req.readOnly, owns: shown, before: a.before, after, started: a.started, ended,
+  });
+  writeResult(root, req.file, {
+    status,
+    name: req.name,
+    why,
+    exitCode: o.exitCode,
+    ...(o.reason ? { reasons: [o.reason] } : {}),
+    check,
+    changes: { files: after.files, stat: after.stat, ...(after.error ? { error: after.error } : {}), alreadyChangedAtStart: a.before?.files ?? [] },
+    summary,
+  });
 }
 
 // run-agent.ps1's own last look found the folder changed in the moment between
 // the app's check and its PowerShell starting, so claude never ran. The pane
 // stays, showing what changed.
-function notStartedAtLastLook(id: number, request: AgentRequest): void {
+function notStartedAtLastLook(id: number): void {
+  const a = agentPanes.get(id);
+  if (!a) return;
   const reason = 'its folder changed in the moment before claude started (its pane says how)';
-  writeResult(projectRoot, request.file, { status: 'rejected', name: request.name, reasons: [`not started: ${reason}`] });
-  sendToPage('agent:ended', id, null);
-  tellNotStarted(win, request.name, reason);
+  a.status = 'failed';
+  sendToPage('agent:status', id, 'failed');
+  writeResult(a.root, a.request.file, { status: 'rejected', name: a.request.name, reasons: [`not started: ${reason}`] });
+  tellNotStarted(win, a.request.name, reason);
+  startNextQueued();
+}
+
+// Ends a process and everything it started (its whole process tree), with
+// Windows' own taskkill. Waits until taskkill has finished.
+function killTree(pid: number): Promise<void> {
+  return new Promise((resolve) => {
+    const taskkill = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe');
+    execFile(taskkill, ['/T', '/F', '/PID', String(pid)], { windowsHide: true, timeout: 10000 }, () => resolve());
+  });
+}
+
+// Stops a queued or running sub-agent: a queued one never starts; a running
+// one's whole process tree is ended (its PowerShell, claude and everything
+// claude started, or its check). Its pane stays, marked "stopped".
+async function stopAgent(id: number, why: StopReason): Promise<void> {
+  const a = agentPanes.get(id);
+  if (!a || !isActive(a) || a.stopping) return;
+  a.stopping = why;
+  const index = queue.indexOf(id);
+  if (index >= 0) queue.splice(index, 1);
+  a.status = 'stopped';
+  sendToPage('agent:status', id, 'stopped'); // before the kill, so the page keeps the pane
+  const sh = shells.get(id);
+  const inCheck = !!sh?.checking; // stopped while its check was running
+  const checkOutput = sh?.checkOutput ?? '';
+  if (sh) {
+    sh.agentRunning = false;
+    sh.checking = false;
+    await killTree(sh.proc.pid);
+    if (!sh.killed) {
+      sh.killed = true;
+      try {
+        sh.proc.kill();
+      } catch {
+        // Already gone.
+      }
+    }
+    await Promise.race([sh.exited, new Promise<void>((resolve) => setTimeout(resolve, 3000))]);
+  }
+  if (why === 'stop' || why === 'switch' || why === 'mode') {
+    const what = sh ? 'this sub-agent and everything it started were ended' : 'it never started';
+    const because = why === 'switch' ? ', because another project was opened' : why === 'mode' ? ', because Terminal mode was turned on' : '';
+    sendToPage('shell:output', id, `\r\n\x1b[90m-- stopped${because}: ${what}. Click \u00d7 to close the pane. --\x1b[0m\r\n`);
+  }
+  await finishAgent(id, { exitCode: inCheck ? 0 : null, check: inCheck ? 'stopped' : null, output: checkOutput, stopped: why });
 }
 
 // Gets an approved sub-agent ready to start: writes the launcher script and
 // the task file, and returns the PowerShell command and the pane's extras.
 // The task travels only inside the task file, never on a command line here.
-function prepareAgent(request: AgentRequest, claude: string) {
+function prepareAgent(request: AgentRequest, claude: string, root: string) {
+  const appFolder = path.join(root, '.agent-terminal');
   const tasksFolder = path.join(appFolder, 'tasks');
   fs.mkdirSync(tasksFolder, { recursive: true });
   const script = path.join(appFolder, 'run-agent.ps1');
@@ -209,7 +530,16 @@ function prepareAgent(request: AgentRequest, claude: string) {
   const base = path.basename(request.file, '.json').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 60);
   const taskFile = path.join(tasksFolder, `${base}-${randomBytes(4).toString('hex')}.json`);
   const body = Buffer.from(
-    JSON.stringify({ name: request.name, task: request.task, readOnly: request.readOnly, model: request.model, folder: request.folder }, null, 2) + '\n',
+    JSON.stringify({
+      name: request.name,
+      task: request.task,
+      readOnly: request.readOnly,
+      model: request.model,
+      folder: request.folder,
+      check: request.check,
+      checkFolder: root,
+      checkTimeoutSeconds: CHECK_TIMEOUT_SECONDS,
+    }, null, 2) + '\n',
     'utf8',
   );
   fs.writeFileSync(taskFile, body);
@@ -231,17 +561,17 @@ function prepareAgent(request: AgentRequest, claude: string) {
 // Ends one process and waits until it is really gone. Gives up waiting
 // after 3 seconds so the app can never hang on the way out.
 function killShell(id: number): Promise<void> {
-  const shell = shells.get(id);
-  if (!shell) return Promise.resolve();
-  if (!shell.killed) {
-    shell.killed = true;
-    shell.proc.kill();
+  const sh = shells.get(id);
+  if (!sh) return Promise.resolve();
+  if (!sh.killed) {
+    sh.killed = true;
+    sh.proc.kill();
   }
-  return Promise.race([shell.exited, new Promise<void>((resolve) => setTimeout(resolve, 3000))]);
+  return Promise.race([sh.exited, new Promise<void>((resolve) => setTimeout(resolve, 3000))]);
 }
 
 // Only trust messages that come from our own window.
-function fromOurWindow(event: IpcMainEvent): boolean {
+function fromOurWindow(event: IpcMainEvent | IpcMainInvokeEvent): boolean {
   return win !== null && event.sender === win.webContents;
 }
 
@@ -256,100 +586,566 @@ function isGridSize(cols: unknown, rows: unknown): boolean {
 // Finds the running process a message is about, if the message is valid.
 function shellFor(event: IpcMainEvent, id: unknown): Shell | undefined {
   if (!fromOurWindow(event) || !isPaneId(id)) return undefined;
-  const shell = shells.get(id);
-  return shell && !shell.killed ? shell : undefined;
+  const sh = shells.get(id);
+  return sh && !sh.killed ? sh : undefined;
 }
 
-// The five messages the page can send (see preload.ts).
+// ---- Messages from the page: panes ---------------------------------------------------
+
+// A new pane starts in the open project, or in your home folder if none is open.
 ipcMain.on('shell:start', (event, id: unknown, cols: unknown, rows: unknown) => {
-  if (fromOurWindow(event) && isPaneId(id) && !shells.has(id) && isGridSize(cols, rows)) {
-    const role = id === PROCTOR_ID ? 'proctor' : 'terminal';
-    startProcess(id, cols as number, rows as number, role, 'powershell.exe', ['-NoLogo'], projectRoot);
+  if (fromOurWindow(event) && isPaneId(id) && !shells.has(id) && !agentPanes.has(id) && isGridSize(cols, rows)) {
+    const role = id === PROCTOR_ID ? firstPaneRole() : 'terminal';
+    startProcess(id, cols as number, rows as number, role, 'powershell.exe', ['-NoLogo'], projectRoot ?? homeFolder());
   }
 });
 
-// Opens an approved sub-agent. The page only passes on the ticket it was
-// given; the command itself never leaves this process.
+// An approved sub-agent's pane is ready. The page only passes on the ticket it
+// was given; the command itself never leaves this process. It starts now, or
+// waits in the queue if MAX_RUNNING sub-agents are already running.
 ipcMain.on('shell:start-agent', (event, id: unknown, ticket: unknown, cols: unknown, rows: unknown) => {
-  if (!fromOurWindow(event) || !isPaneId(id) || shells.has(id) || !isGridSize(cols, rows)) return;
-  const request = typeof ticket === 'string' ? approved.get(ticket) : undefined;
-  if (!request || !claudePath) return;
+  if (!fromOurWindow(event) || !isPaneId(id) || shells.has(id) || agentPanes.has(id) || !isGridSize(cols, rows)) return;
+  const entry = typeof ticket === 'string' ? approved.get(ticket) : undefined;
+  if (!entry || !claudePath || entry.root !== projectRoot) {
+    sendToPage('shell:exit', id, null); // its ticket was cancelled (another project, or Terminal mode): the page removes the pane
+    return;
+  }
   approved.delete(ticket as string);
-  // The last look at its folder, right before it starts: it must still be the
-  // same real folder, inside the project (see folderStillTheSame). If not,
-  // nothing runs, and the pane the page made for it goes away.
-  const changed = folderStillTheSame(projectRoot, request);
-  if (changed) {
-    writeResult(projectRoot, request.file, { status: 'rejected', name: request.name, reasons: [`not started: ${changed}`] });
-    sendToPage('shell:exit', id, null);
-    tellNotStarted(win, request.name, changed);
-    return;
+  const a: AgentPane = { request: entry.request, root: entry.root, status: 'queued', cols: cols as number, rows: rows as number, before: null, started: null, stopping: null };
+  agentPanes.set(id, a);
+  if (quitting || runningCount() >= MAX_RUNNING) {
+    queue.push(id);
+    setStatus(id, a, 'queued');
+    sendToPage('shell:output', id, `\x1b[90mQueued: it starts by itself when one of the ${MAX_RUNNING} running sub-agents ends.\x1b[0m\r\n`);
+  } else {
+    void launchAgent(id);
   }
-  let launch: ReturnType<typeof prepareAgent>;
-  try {
-    launch = prepareAgent(request, claudePath);
-  } catch (err) {
-    sendToPage('shell:output', id, `\r\nCould not prepare the sub-agent: ${(err as Error).message}\r\n`);
-    agentEnded(id, request, null, (err as Error).message);
-    return;
-  }
-  // The arguments are the app's own paths; run-agent.ps1 reads the task itself.
-  // It starts in the folder's real path, just checked.
-  startProcess(id, cols as number, rows as number, 'subagent', 'powershell.exe', toWindowsCommandLine(launch.args), request.folder, {
-    request,
-    env: launch.env,
-    endNonce: launch.endNonce,
-  });
 });
 
 ipcMain.on('shell:input', (event, id: unknown, data: unknown) => {
-  const shell = shellFor(event, id);
-  if (shell && typeof data === 'string') shell.proc.write(data);
+  const sh = shellFor(event, id);
+  if (sh && typeof data === 'string') sh.proc.write(data);
 });
 
 ipcMain.on('shell:resize', (event, id: unknown, cols: unknown, rows: unknown) => {
-  const shell = shellFor(event, id);
-  if (!shell || !isGridSize(cols, rows)) return;
+  if (!fromOurWindow(event) || !isPaneId(id) || !isGridSize(cols, rows)) return;
+  const a = agentPanes.get(id);
+  if (a) {
+    a.cols = cols as number; // a queued sub-agent starts at its pane's latest size
+    a.rows = rows as number;
+  }
+  const sh = shellFor(event, id);
+  if (!sh) return;
   try {
-    shell.proc.resize(cols as number, rows as number);
+    sh.proc.resize(cols as number, rows as number);
   } catch {
     // It ended a moment ago; its exit message is on the way.
   }
 });
 
-// The page sends this when a pane's close button is clicked.
+// The page sends this when a pane's close button is clicked. A sub-agent that
+// is still queued or running is stopped (its whole process tree ends).
 ipcMain.on('shell:kill', (event, id: unknown) => {
-  if (fromOurWindow(event) && isPaneId(id)) killShell(id);
+  if (!fromOurWindow(event) || !isPaneId(id)) return;
+  const a = agentPanes.get(id);
+  if (a && isActive(a)) {
+    void stopAgent(id, 'closed').finally(() => agentPanes.delete(id));
+    return;
+  }
+  agentPanes.delete(id);
+  void killShell(id);
+});
+
+// The Stop button on a sub-agent's pane, and Stop all in the toolbar. Queued
+// ones are taken out of the queue first, so none starts as the others end.
+ipcMain.on('agent:stop', (event, id: unknown) => {
+  if (fromOurWindow(event) && isPaneId(id)) void stopAgent(id, 'stop');
+});
+
+ipcMain.on('agent:stop-all', (event) => {
+  if (!fromOurWindow(event)) return;
+  const active = [...agentPanes].filter(([, a]) => isActive(a));
+  active.sort(([, x], [, y]) => (x.status === 'queued' ? 0 : 1) - (y.status === 'queued' ? 0 : 1));
+  for (const [id] of active) void stopAgent(id, 'stop');
+});
+
+// ---- Proctor mode and Terminal mode -------------------------------------------------
+//
+// Proctor mode: the first pane is the Proctor, which may ask for sub-agents
+// once a project is open. Terminal mode: every pane is a plain PowerShell, the
+// first one included; no request is read and no sub-agent runs. The page
+// remembers which one you chose, and tells main.ts before the first pane starts.
+
+type Mode = 'proctor' | 'terminal';
+let mode: Mode = 'proctor';
+let projectName: string | null = null;
+const firstPaneRole = (): Role => (mode === 'proctor' ? 'proctor' : 'terminal');
+const firstPaneLabel = () => (mode === 'proctor' ? 'the Proctor' : 'Terminal 1');
+const samePath = (a: string, b: string) => path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
+
+// The gatekeeper runs only in Proctor mode with a project open.
+async function updateGatekeeper(): Promise<void> {
+  const root = projectRoot;
+  const wanted = mode === 'proctor' && root !== null;
+  if (!wanted && stopWatching) {
+    stopWatching();
+    stopWatching = null;
+  }
+  if (wanted && !stopWatching) {
+    await excludeAppFolder(root, gitPath);
+    stopWatching = startWatching(root);
+  }
+}
+
+// Ends every sub-agent: no more requests are read, an approval window still
+// open counts as Deny, approved ones that haven't started never do, and queued
+// or running ones are stopped (their whole process trees).
+async function endSubagents(why: 'switch' | 'mode'): Promise<void> {
+  if (stopWatching) {
+    stopWatching();
+    stopWatching = null;
+  }
+  for (const child of win?.getChildWindows() ?? []) child.close(); // the approval window: closing it is Deny
+  for (const [ticket, { request, root }] of approved) {
+    approved.delete(ticket);
+    writeResult(root, request.file, { status: 'rejected', name: request.name, reasons: [`not started: ${STOP_WHY[why].replace(/ while it was running$/, '')}`] });
+  }
+  const active = [...agentPanes].filter(([, a]) => isActive(a)).map(([id]) => id);
+  await Promise.all(active.map((id) => stopAgent(id, why)));
+}
+
+// The programs running in a pane's PowerShell right now (its child processes),
+// such as claude.exe. Empty if it's just waiting at its prompt.
+function programsRunningIn(pid: number): Promise<string[]> {
+  return new Promise((resolve) => {
+    execFile(
+      'powershell.exe',
+      ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `Get-CimInstance Win32_Process -Filter 'ParentProcessId=${Math.trunc(pid)}' | ForEach-Object { $_.Name }`],
+      { windowsHide: true, timeout: 20000 },
+      (err, stdout) => {
+        const names = err ? [] : String(stdout).split(/\r?\n/).map((n) => n.trim()).filter((n) => n && !/^(conhost|openconsole)\.exe$/i.test(n));
+        resolve([...new Set(names)]);
+      },
+    );
+  });
+}
+
+// What a project or mode change would end: sub-agents at work, and programs
+// running in the first pane (its PowerShell restarts).
+async function whatWouldEnd(stopsSubagents: boolean): Promise<string[]> {
+  const lines: string[] = [];
+  const agents = stopsSubagents ? [...[...agentPanes.values()].filter(isActive).map((a) => a.request.name), ...[...approved.values()].map((e) => e.request.name)] : [];
+  if (agents.length) {
+    lines.push(`Sub-agents still at work: ${agents.join(', ')}. They will be stopped, with everything they started, and their results will say "stopped".`);
+  }
+  const first = shells.get(PROCTOR_ID);
+  const programs = first ? await programsRunningIn(first.proc.pid) : [];
+  if (programs.length) {
+    const label = firstPaneLabel();
+    lines.push(`${label[0].toUpperCase()}${label.slice(1)} is running ${programs.join(', ')}. Its PowerShell restarts, which ends ${programs.length === 1 ? 'it' : 'them'}.`);
+  }
+  return lines;
+}
+
+// A question with two buttons: yes, and Cancel (which Enter and Esc pick).
+async function confirm(title: string, message: string, detail: string, yes: string): Promise<boolean> {
+  if (!win) return false;
+  const { response } = await dialog.showMessageBox(win, { type: 'question', title, message, detail, buttons: [yes, 'Cancel'], defaultId: 1, cancelId: 1, noLink: true });
+  return response === 0;
+}
+
+// Restarts the first pane's PowerShell, in the open project (or your home
+// folder) and in the current mode's role. Its pane stays; its screen is cleared.
+async function restartFirstPane(note: string): Promise<void> {
+  const sh = shells.get(PROCTOR_ID);
+  if (!sh) return;
+  const { cols, rows } = sh.proc;
+  sh.replaced = true;
+  sh.killed = true;
+  await killTree(sh.proc.pid);
+  try {
+    sh.proc.kill();
+  } catch {
+    // Already gone.
+  }
+  await Promise.race([sh.exited, new Promise<void>((resolve) => setTimeout(resolve, 3000))]);
+  if (shells.get(PROCTOR_ID) === sh) shells.delete(PROCTOR_ID);
+  sendToPage('shell:reset', PROCTOR_ID);
+  // The new PowerShell prints the note itself, as its first line: a new
+  // console paints its screen from the top, over anything written before it.
+  // The note (which holds a folder's name) travels in an environment variable,
+  // never in the command: PowerShell reads ' and the curly quotes alike as
+  // quote marks, so a folder named it’s could end a quoted string and run
+  // the rest of its name. A variable's value is only ever text.
+  const say = "Write-Host ('-- ' + $env:MTOS_NOTE + ' --') -ForegroundColor DarkGray; Remove-Item Env:MTOS_NOTE";
+  const args = toWindowsCommandLine(['-NoLogo', '-NoExit', '-Command', say]);
+  startProcess(PROCTOR_ID, cols, rows, firstPaneRole(), 'powershell.exe', args, projectRoot ?? homeFolder(), undefined, { MTOS_NOTE: note });
+}
+
+// Puts the Proctor's rules in the open project when Proctor mode is turned on:
+// written if there's no CLAUDE.md, asked about if it has its own (or an old copy).
+async function rulesForProctorMode(root: string): Promise<{ done: string; file?: string } | null> {
+  const check = await inspectProject(root, gitPath, rulesText());
+  if (!check.ok || !check.path || check.rules === 'present') return null;
+  let consent = check.rules === 'none';
+  if (check.rules === 'missing' || check.rules === 'outdated') {
+    const file = check.rulesFile ?? 'CLAUDE.md';
+    consent = await confirm(
+      'The Proctor’s rules',
+      check.rules === 'missing' ? `Add the Proctor’s rules to ${file}?` : `Update the Proctor’s rules in ${file}?`,
+      check.rules === 'missing'
+        ? `${projectName ?? root} has its own ${file}. The rules tell the Proctor how to ask for sub-agents; they go at the end, and your own text stays as it is. Without them, the Proctor won’t know how to ask.`
+        : `${file} has an older copy of the Proctor’s rules. Only that part changes.`,
+      check.rules === 'missing' ? 'Add the rules' : 'Update the rules',
+    );
+  }
+  try {
+    return { done: applyRules(check.path, check, rulesText(), consent), file: check.rulesFile };
+  } catch (err) {
+    return { done: `failed: ${(err as Error).message}` };
+  }
+}
+
+ipcMain.handle('settings:get', (event) => (fromOurWindow(event) ? settingsView() : null));
+
+// Changes some settings ({ pinned }, { approveKey }, { approveAnywhere }).
+// Every value is checked here, whatever the page sent. If Windows won't give
+// mtos the keys, nothing changes and the answer says why.
+ipcMain.handle('settings:set', (event, patch: unknown) => {
+  if (!fromOurWindow(event) || !patch || typeof patch !== 'object' || Array.isArray(patch)) return null;
+  const p = patch as Record<string, unknown>;
+  const next: Settings = { ...settings };
+  if ('pinned' in p) {
+    if (typeof p.pinned !== 'boolean') return null;
+    next.pinned = p.pinned;
+  }
+  if ('approveAnywhere' in p) {
+    if (typeof p.approveAnywhere !== 'boolean') return null;
+    next.approveAnywhere = p.approveAnywhere;
+  }
+  if ('approveKey' in p) {
+    const problem = p.approveKey === null ? null : keyComboProblem(p.approveKey);
+    if (problem) return { ok: false, message: problem, settings: settingsView() };
+    next.approveKey = p.approveKey as string | null;
+  }
+  if (next.approveKey !== settings.approveKey || next.approveAnywhere !== settings.approveAnywhere) {
+    if (!registerApproveKey(next)) {
+      registerApproveKey(settings); // the old keys back
+      return {
+        ok: false,
+        message: `Windows wouldn\u2019t give mtos ${next.approveKey}: another program already uses those keys. Pick others, or let them work only while mtos is in front.`,
+        settings: settingsView(),
+      };
+    }
+  }
+  settings = next;
+  applyPin();
+  try {
+    saveSettings(settingsFile(), settings);
+  } catch (err) {
+    return { ok: true, message: `Changed, but mtos couldn\u2019t save it for next time: ${(err as Error).message}`, settings: settingsView() };
+  }
+  return { ok: true, settings: settingsView() };
+});
+
+ipcMain.handle('mode:set', async (event, next: unknown) => {
+  if (!fromOurWindow(event) || (next !== 'proctor' && next !== 'terminal')) return null;
+  if (next === mode) return { ok: true, mode };
+  if (opening) return { ok: false, mode, message: 'Wait until the project has opened.' };
+  opening = true;
+  try {
+    if (!shells.has(PROCTOR_ID)) {
+      // Before the first pane starts (the page tells the saved mode first).
+      if (next === 'terminal') await endSubagents('mode');
+      mode = next;
+      await updateGatekeeper();
+      return { ok: true, mode };
+    }
+    const ending = await whatWouldEnd(next === 'terminal');
+    if (ending.length) {
+      const what = next === 'terminal' ? 'Terminal mode: every pane becomes a plain PowerShell, and sub-agents are off.' : 'Proctor mode: the first pane becomes the Proctor.';
+      if (!(await confirm('Switch mode?', `Switch to ${next === 'terminal' ? 'Terminal' : 'Proctor'} mode?`, [what, ...ending].join('\n\n'), 'Switch'))) {
+        return { ok: false, cancelled: true, mode };
+      }
+    }
+    if (next === 'terminal') await endSubagents('mode');
+    mode = next;
+    const rules = mode === 'proctor' && projectRoot ? await rulesForProctorMode(projectRoot) : null;
+    await updateGatekeeper();
+    await restartFirstPane(
+      mode === 'proctor'
+        ? `Proctor mode: this pane is the Proctor${projectRoot ? `, in ${projectRoot}` : '. Open a project (the house, top left) to use sub-agents'}`
+        : 'Terminal mode: this pane is a plain PowerShell. Sub-agents are off',
+    );
+    return { ok: true, mode, rulesDone: rules?.done ?? null, rulesFile: rules?.file ?? null };
+  } finally {
+    opening = false;
+  }
+});
+
+// ---- Messages from the page: the project ---------------------------------------------
+
+// What the Projects page needs: a project given at launch, the open one, the
+// mode, and the recent projects.
+ipcMain.handle('project:info', (event) => {
+  if (!fromOurWindow(event)) return null;
+  return {
+    preset: presetProject,
+    open: projectRoot,
+    name: projectName,
+    home: homeFolder(),
+    mode,
+    recents: loadRecents(recentFile()).filter((r) => r.exists),
+  };
+});
+
+// "Choose a folder...": Windows' own folder picker.
+ipcMain.handle('project:choose', async (event) => {
+  if (!fromOurWindow(event) || !win) return null;
+  const result = await dialog.showOpenDialog(win, { title: 'Open a project folder', properties: ['openDirectory'] });
+  return result.canceled ? null : (result.filePaths[0] ?? null);
+});
+
+// Checks a folder without changing anything.
+ipcMain.handle('project:check', async (event, folder: unknown) => {
+  if (!fromOurWindow(event)) return null;
+  return inspectProject(folder, gitPath, rulesText());
+});
+
+// You clicked "Run git init here".
+ipcMain.handle('project:git-init', async (event, folder: unknown) => {
+  if (!fromOurWindow(event)) return null;
+  const check = await inspectProject(folder, gitPath, rulesText());
+  if (check.ok || !check.canInit || !check.path) return check;
+  const error = await initRepo(check.path, gitPath);
+  if (error) return { ...check, message: `git init failed: ${error}` };
+  return inspectProject(folder, gitPath, rulesText());
+});
+
+// Opens a project: checks it again, and asks first if that would stop
+// sub-agents or end a program running in the first pane. In Proctor mode it
+// puts the Proctor's rules in place (adding them to an existing CLAUDE.md
+// only if addRules is true) and watches for the Proctor's requests. The first
+// pane's PowerShell restarts in the project; other panes carry on.
+ipcMain.handle('project:open', async (event, folder: unknown, addRules: unknown) => {
+  if (!fromOurWindow(event)) return null;
+  if (opening) return { ok: false, folder, message: 'A project is already being opened.' };
+  opening = true;
+  try {
+    const check = await inspectProject(folder, gitPath, rulesText());
+    if (!check.ok || !check.path) return check;
+    if (projectRoot && samePath(projectRoot, check.path)) return { ...check, same: true };
+    const name = check.name ?? check.path;
+    const ending = await whatWouldEnd(true);
+    if (ending.length && !(await confirm('Open another project?', `Open ${name}?`, [...ending, 'Other terminals keep running where they are.'].join('\n\n'), `Open ${name}`))) {
+      return { ...check, ok: false, cancelled: true, message: `${name} was not opened.` };
+    }
+    let rulesDone: ReturnType<typeof applyRules> | null = null;
+    if (mode === 'proctor') {
+      try {
+        rulesDone = applyRules(check.path, check, rulesText(), addRules === true);
+      } catch (err) {
+        return { ...check, ok: false, message: `Could not write the Proctor's rules: ${(err as Error).message}` };
+      }
+    }
+    await endSubagents('switch');
+    projectRoot = check.path;
+    projectName = name;
+    rememberProject(recentFile(), check.path, name);
+    await updateGatekeeper();
+    if (shells.has(PROCTOR_ID)) await restartFirstPane(`${firstPaneLabel() === 'Terminal 1' ? 'Terminal 1' : 'The Proctor'} now works in ${check.path}`);
+    return { ...check, rulesDone };
+  } finally {
+    opening = false;
+  }
+});
+
+// Watches <project>/.agent-terminal/requests/ for the Proctor's requests.
+// Returns the function that stops watching.
+function startWatching(root: string): () => void {
+  return startGatekeeper({
+    projectRoot: root,
+    claudePath,
+    getWindow: () => win,
+    paneKeys: () => [...shells.values()].map((sh) => ({ key: sh.key, role: sh.role })),
+    // Every sub-agent that holds its paths: queued, starting or running, and
+    // approved ones whose pane is still opening.
+    runningAgents: () => [...[...agentPanes.values()].filter(isActive).map((a) => a.request), ...[...approved.values()].map((e) => e.request)],
+    // Every smaller pane on the page: terminals, sub-agents (a stopped one's
+    // pane stays until you close it), and approved ones still opening.
+    hasRoomForPane: () =>
+      shells.size - (shells.has(PROCTOR_ID) ? 1 : 0) + [...agentPanes.keys()].filter((id) => !shells.has(id)).length + approved.size < MAX_SIDE_PANES,
+    openAgent: (request) => {
+      if (root !== projectRoot || mode !== 'proctor') {
+        writeResult(root, request.file, { status: 'rejected', name: request.name, reasons: ['not started: the project or mode changed while the approval window was open'] });
+        return;
+      }
+      const ticket = randomBytes(16).toString('hex');
+      approved.set(ticket, { request, root });
+      sendToPage('agent:open', { ticket, name: request.name, readOnly: request.readOnly, model: request.model });
+    },
+  });
+}
+
+// ---- Messages from the page: GitHub ----------------------------------------------------
+
+let knownRepos = new Set<string>(); // the repos last listed: only these can be cloned
+let lastCloneParent: string | null = null;
+const BUSY = { ok: false, message: 'Another GitHub step is still running. Wait for it to finish.' };
+
+// Your GitHub repos (or why they can't be listed, with the command that fixes it).
+ipcMain.handle('github:repos', async (event) => {
+  if (!fromOurWindow(event)) return null;
+  const list = await listRepos(findGh());
+  if (list.state === 'ok') knownRepos = new Set(list.repos.map((r) => r.fullName));
+  return list;
+});
+
+// "Clone and open": asks where to put it (Windows' folder picker), clones it
+// into a new folder there, named after the repo. The page then opens it.
+ipcMain.handle('github:clone', async (event, fullName: unknown) => {
+  if (!fromOurWindow(event) || !win) return null;
+  if (!isFullName(fullName) || !knownRepos.has(fullName)) return { ok: false, message: 'That repo isn’t in your list any more. Click Refresh and try again.' };
+  const gh = findGh();
+  if (!gh) return { ok: false, message: `GitHub CLI (gh) isn’t installed. Install it with: ${INSTALL_GH}` };
+  if (githubBusy) return BUSY;
+  githubBusy = true;
+  try {
+    const picked = await dialog.showOpenDialog(win, {
+      title: `Where should ${fullName} go? It gets its own folder inside the one you pick.`,
+      buttonLabel: 'Clone here',
+      properties: ['openDirectory', 'createDirectory'],
+      defaultPath: lastCloneParent ?? (projectRoot ? path.dirname(projectRoot) : homeFolder()),
+    });
+    const parent = picked.canceled ? null : picked.filePaths[0];
+    if (!parent) return { ok: false, cancelled: true };
+    if (parent.startsWith('\\\\')) return { ok: false, message: 'mtos doesn’t clone into network folders (\\\\server\\share). Pick a folder on this computer.' };
+    const dest = path.join(parent, cloneFolderName(fullName)!);
+    if (fs.existsSync(dest)) return { ok: false, message: `${dest} already exists. Pick another place, or open that folder with Choose a folder…` };
+    lastCloneParent = parent;
+    const r = await cloneRepo(gh, fullName, parent, dest);
+    if (r.code !== 0) {
+      return { ok: false, message: r.timedOut ? 'Cloning took longer than 15 minutes and was stopped.' : `Cloning failed: ${lastLines(r.stderr) || `exit code ${r.code}`}` };
+    }
+    return { ok: true, folder: dest };
+  } finally {
+    githubBusy = false;
+  }
+});
+
+// The open project's remotes, branch, and what isn't pushed. git alone,
+// nothing fetched.
+ipcMain.handle('github:status', async (event) => {
+  if (!fromOurWindow(event)) return null;
+  const root = projectRoot;
+  if (!root) return { state: 'no-project' };
+  if (!gitPath) return { state: 'error', message: 'git.exe wasn’t found on PATH.' };
+  const s = await repoState(gitPath, root);
+  if (!s.ok) return { state: 'error', message: s.message };
+  return {
+    state: 'ok',
+    name: projectName,
+    root,
+    hasCommits: s.hasCommits,
+    commits: s.commits,
+    branch: s.branch,
+    remotes: s.remotes.map((r) => ({ name: r.name, url: redactUrl(r.push), github: r.github ? `${r.github.owner}/${r.github.name}` : null })),
+    upstream: s.upstream ? { name: s.upstream.short, gone: s.upstream.gone } : null,
+    ahead: s.ahead,
+    behind: s.behind,
+    notOnAnyRemote: s.notOnAnyRemote,
+    suggestedName: suggestRepoName(path.basename(root)),
+    gh: findGh() !== null,
+  };
+});
+
+// Push: the branch goes to its upstream, or to the remote you picked. Always
+// confirmed first, with the repository, private or public, and the branch.
+ipcMain.handle('github:push', async (event, remote: unknown) => {
+  if (!fromOurWindow(event) || !win) return null;
+  const root = projectRoot;
+  if (!root || !gitPath) return { ok: false, message: 'Open a project first.' };
+  if (githubBusy) return BUSY;
+  githubBusy = true;
+  try {
+    const s = await repoState(gitPath, root);
+    if (!s.ok) return { ok: false, message: s.message };
+    const t = pushTarget(s, typeof remote === 'string' ? remote : null);
+    if ('error' in t) return { ok: false, message: t.error };
+    const r = s.remotes.find((x) => x.name === t.remote)!;
+    const repo = r.github ? `${r.github.owner}/${r.github.name}` : redactUrl(r.push);
+    const visibility = r.github ? await repoVisibility(findGh(), r.github.owner, r.github.name) : 'unknown: it isn’t a GitHub repository';
+    const yes = await confirm(r.github ? 'Push to GitHub?' : 'Push?', `Push ${t.localBranch} to ${repo}?`, [
+      `Repository: ${repo}`,
+      `Visibility: ${visibility}`,
+      `Branch: ${t.localBranch} → ${t.remote}/${t.remoteBranch}`,
+      `Commits it doesn’t have yet: ${t.commits} (as of the last time git talked to it)`,
+      `Remote: ${t.remote}, ${redactUrl(r.push)}`,
+      ...(t.setUpstream ? [`mtos also links ${t.localBranch} to ${t.remote}/${t.remoteBranch}, so next time it can tell what isn’t pushed.`] : []),
+    ].join('\n'), 'Push');
+    if (!yes) return { ok: false, cancelled: true, message: 'Nothing was pushed: you chose Cancel.' };
+    if (projectRoot !== root) return { ok: false, message: 'Another project was opened meanwhile. Nothing was pushed.' };
+    const result = await pushBranch(gitPath, root, t);
+    if (result.code !== 0) return { ok: false, message: `The push failed. git said:\n${lastLines(result.stderr, 10, '\n') || `exit code ${result.code}`}` };
+    return { ok: true, message: `Pushed ${t.localBranch} to ${t.remote}/${t.remoteBranch}.` };
+  } finally {
+    githubBusy = false;
+  }
+});
+
+// "Create GitHub repo and push", for a project with no remote. Confirmed
+// first, with the new repository's full name, private or public, and the branch.
+ipcMain.handle('github:create', async (event, name: unknown, visibility: unknown) => {
+  if (!fromOurWindow(event) || !win) return null;
+  const root = projectRoot;
+  if (!root || !gitPath) return { ok: false, message: 'Open a project first.' };
+  const problem = repoNameProblem(name);
+  if (problem) return { ok: false, message: problem };
+  if (visibility !== 'private' && visibility !== 'public') return { ok: false, message: 'Choose Private or Public.' };
+  const gh = findGh();
+  if (!gh) return { ok: false, message: `GitHub CLI (gh) isn’t installed. Install it with: ${INSTALL_GH}. Then sign in with: ${SIGN_IN_GH}` };
+  if (githubBusy) return BUSY;
+  githubBusy = true;
+  try {
+    const s = await repoState(gitPath, root);
+    if (!s.ok) return { ok: false, message: s.message };
+    if (s.remotes.length) return { ok: false, message: 'This project already has a remote, so mtos won’t add another. Push to it instead.' };
+    if (!s.hasCommits) return { ok: false, message: 'There are no commits to push yet: commit something first.' };
+    if (!s.branch) return { ok: false, message: 'This project isn’t on a branch (a "detached HEAD"): switch to a branch first.' };
+    const who = await ghLogin(gh);
+    if ('problem' in who) {
+      const p = who.problem;
+      return { ok: false, message: p.state === 'signed-out' ? `GitHub CLI isn’t signed in. Sign in with: ${SIGN_IN_GH}` : p.state === 'error' ? `GitHub CLI: ${p.message}` : 'GitHub CLI isn’t ready.' };
+    }
+    const full = `${who.login}/${name as string}`;
+    const yes = await confirm('Create a GitHub repository?', `Create ${full} on GitHub and push ${s.branch} to it?`, [
+      `Repository: ${full} (new)`,
+      `Visibility: ${visibilityLabel(visibility)}`,
+      `Branch: ${s.branch} (${s.commits} commit${s.commits === 1 ? '' : 's'})`,
+      `This also adds a remote named origin to ${projectName ?? root}, pointing at the new repository.`,
+    ].join('\n'), 'Create and push');
+    if (!yes) return { ok: false, cancelled: true, message: 'Nothing was created: you chose Cancel.' };
+    if (projectRoot !== root) return { ok: false, message: 'Another project was opened meanwhile. Nothing was created.' };
+    const r = await createRepo(gh, root, name as string, visibility);
+    if (r.code !== 0) return { ok: false, message: `GitHub CLI couldn’t do it. It said:\n${lastLines(r.stderr, 10, '\n') || `exit code ${r.code}`}` };
+    return { ok: true, message: `Created ${full} (${visibility}) and pushed ${s.branch} to it.` };
+  } finally {
+    githubBusy = false;
+  }
 });
 
 // Windows groups the app's window under this ID, the same one the mtos
 // shortcut carries (scripts/make-shortcut.cjs), so the taskbar shows the mtos
 // icon and name, and a pinned shortcut reopens the app.
-app.setAppUserModelId('mtos.agent-terminal');
+app.setAppUserModelId(APP_ID);
 
 app.whenReady().then(() => {
   // No menu bar. Its shortcuts (Ctrl+C, Ctrl+V, Ctrl+A, Ctrl+R, Ctrl+W...)
   // would steal keys that belong to PowerShell.
   Menu.setApplicationMenu(null);
+  settings = loadSettings(settingsFile());
+  registerApproveKey(settings); // if Windows says no, the Settings page says so
   createWindow();
-
-  // Watch <project>/.agent-terminal/requests/ for the Proctor's requests.
-  startGatekeeper({
-    projectRoot,
-    claudePath,
-    getWindow: () => win,
-    paneKeys: () => [...shells.values()].map((shell) => ({ key: shell.key, role: shell.role })),
-    runningAgents: () => [
-      ...[...shells.values()].flatMap((shell) => (shell.agent && shell.agentRunning ? [shell.agent] : [])),
-      ...approved.values(),
-    ],
-    hasRoomForPane: () => shells.size - (shells.has(PROCTOR_ID) ? 1 : 0) + approved.size < MAX_SIDE_PANES,
-    openAgent: (request) => {
-      const ticket = randomBytes(16).toString('hex');
-      approved.set(ticket, request);
-      sendToPage('agent:open', { ticket, name: request.name, readOnly: request.readOnly, model: request.model });
-    },
-  });
 });
 
 // Closing the window quits the app...
@@ -358,11 +1154,18 @@ app.on('window-all-closed', () => {
 });
 
 // ...but the app holds the door until every process is gone, so no
-// powershell.exe or claude.exe is left behind in Task Manager. (Ending a
-// pane's pseudo-terminal also ends everything running in it, such as claude.)
+// powershell.exe or claude.exe is left behind in Task Manager. Running
+// sub-agents are stopped first (their whole process trees), and their results
+// say "stopped".
 app.on('will-quit', (event) => {
-  if (quitting || shells.size === 0) return;
+  globalShortcut.unregisterAll(); // the keys go back to Windows
+  const active = [...agentPanes].filter(([, a]) => isActive(a)).map(([id]) => id);
+  if (quitting || (shells.size === 0 && active.length === 0)) return;
   quitting = true;
   event.preventDefault();
-  Promise.all([...shells.keys()].map(killShell)).then(() => app.quit());
+  queue.length = 0;
+  const stops = Promise.all(active.map((id) => stopAgent(id, 'quit')));
+  Promise.race([stops, new Promise<void>((resolve) => setTimeout(resolve, 8000))])
+    .then(() => Promise.all([...shells.keys()].map(killShell)))
+    .then(() => app.quit());
 });

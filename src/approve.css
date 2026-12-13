@@ -24,7 +24,7 @@ main {
 }
 
 /* No word left alone on the last line of the window's own text. */
-h1, h2, #note, #hint, dd p { text-wrap: pretty; }
+h1, h2, #note, #hint, dd p, #check { text-wrap: pretty; }
 
 h1 {
   flex: none;

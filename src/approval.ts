@@ -3,7 +3,7 @@
 // It replaces Windows' standard message box, which showed the task first and
 // grew with it: a long task could push "Works in", "Will edit" and even the
 // buttons off the screen. This window always shows, top to bottom: the name,
-// where it works, what it will edit, the model, and then the task, exactly
+// where it works, what it will edit, its check, the model, and then the task, exactly
 // as the sub-agent will get it, in a box that scrolls. Approve unlocks only
 // once every part has been on screen, so nothing can be approved unseen.
 // Enter, Esc and closing the window all mean Deny.
@@ -22,6 +22,7 @@ export interface ApprovalInfo {
   readOnly: boolean;
   edits: string[]; // the paths it will edit, relative to the project
   model: string | null;
+  check: string | null; // the command that must succeed for it to pass
   task: string; // exactly what the sub-agent gets
 }
 
@@ -48,6 +49,8 @@ export function askInWindow(parent: BrowserWindow, info: ApprovalInfo): Promise<
         sandbox: true,
       },
     });
+    // Pinned mtos stays above everything, so its approval window must too.
+    if (parent.isAlwaysOnTop()) approval.setAlwaysOnTop(true, 'screen-saver');
     const contents = approval.webContents;
 
     let done = false;

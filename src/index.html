@@ -10,8 +10,29 @@
 </head>
 <body>
   <header id="toolbar">
-    <img id="logo" src="../assets/wordmark.svg" alt="mtos">
+    <div id="brand">
+      <!-- The house: opens the Projects page, and closes it again. -->
+      <button id="home" type="button" aria-label="Projects" aria-pressed="false"
+              title="Projects: open a project, clone one of your GitHub repos, upload this one">
+        <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+          <path d="M1.75 7.6 8 2.2l6.25 5.4" />
+          <path d="M3.6 6.4v7.1h3.15V10h2.5v3.5h3.15V6.4" />
+        </svg>
+      </button>
+      <img id="logo" src="../assets/wordmark.svg" alt="mtos">
+      <span id="project-name"></span>
+      <button id="no-project" type="button" hidden title="Opens the Projects page">Open a project to use sub-agents</button>
+    </div>
     <div id="tools">
+      <!-- Proctor mode: the first pane is the Proctor and can ask for sub-agents.
+           Terminal mode: plain PowerShell panes, no sub-agents. -->
+      <div id="modes" role="group" aria-label="Mode">
+        <button type="button" data-mode="proctor" aria-pressed="true"
+                title="Proctor mode: the first pane is the Proctor, which can ask for sub-agents in an open project">Proctor</button>
+        <button type="button" data-mode="terminal" aria-pressed="false"
+                title="Terminal mode: plain PowerShell panes in one window, no sub-agents">Terminal</button>
+      </div>
+      <button id="stop-all" disabled title="Stop every queued and running sub-agent, and everything they started">Stop all</button>
       <!-- The five layouts. Each little picture shows the Proctor (P) and the
            smaller panes (s). renderer.ts marks the one in use. -->
       <div id="layouts" role="group" aria-label="Layout">
@@ -51,10 +72,141 @@
         </button>
       </div>
       <button id="new-pane" title="New terminal (Ctrl+Shift+T)">+</button>
+      <!-- The pin: keeps mtos on top of every other window. -->
+      <button id="pin" class="icon" type="button" aria-label="Keep mtos on top" aria-pressed="false"
+              title="Keep mtos on top of every other window">
+        <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+          <path d="M5.5 2h5M6.5 2v4.2L4.2 9h7.6L9.5 6.2V2M8 9v5" />
+        </svg>
+      </button>
+      <!-- The gear: opens the Settings page, and closes it again. -->
+      <button id="settings-button" class="icon" type="button" aria-label="Settings" aria-pressed="false" title="Settings">
+        <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+          <circle cx="8" cy="8" r="2.1" />
+          <path d="M8 1.6v1.8M8 12.6v1.8M1.6 8h1.8M12.6 8h1.8M3.5 3.5l1.3 1.3M11.2 11.2l1.3 1.3M3.5 12.5l1.3-1.3M11.2 4.8l1.3-1.3" />
+          <circle cx="8" cy="8" r="4.6" />
+        </svg>
+      </button>
     </div>
   </header>
   <!-- Every pane goes in here, as one grid. renderer.ts sets the grid for the chosen layout. -->
   <main id="layout"></main>
+  <!-- The Projects page (the house in the toolbar). It covers the panes without
+       changing them: they keep their size, and their programs keep running. -->
+  <section id="projects" hidden aria-label="Projects">
+    <div id="projects-box">
+      <div id="projects-head">
+        <div>
+          <h1>Projects</h1>
+          <p id="open-now" class="lead"></p>
+          <p id="open-path" class="path" hidden></p>
+        </div>
+        <button id="projects-close" type="button" title="Back to the terminals (Esc)">Back to terminals</button>
+      </div>
+      <div id="sections">
+        <section class="card" id="local">
+          <h2>Recent projects</h2>
+          <ul id="recents"></ul>
+          <p id="no-recents" class="quiet" hidden>None yet. The projects you open show up&nbsp;here.</p>
+          <button id="choose-folder" type="button">Choose a folder&hellip;</button>
+
+          <!-- Shown when the folder can't be used as it is. -->
+          <div id="problem" class="notice" hidden>
+            <p id="problem-path" class="path"></p>
+            <p id="problem-text"></p>
+            <p id="init-text" hidden>Run <code>git init</code> here? It creates an empty repository (a hidden
+              .git folder) and changes nothing&nbsp;else.</p>
+            <div class="actions">
+              <button id="git-init" type="button" hidden>Run git init here</button>
+              <button id="problem-back" type="button">Choose another folder</button>
+            </div>
+          </div>
+
+          <!-- Shown when the project has its own CLAUDE.md without the Proctor's rules. -->
+          <div id="rules" class="notice" hidden>
+            <p id="rules-path" class="path"></p>
+            <p id="rules-text"></p>
+            <div class="actions">
+              <button id="rules-yes" type="button"></button>
+              <button id="rules-no" type="button"></button>
+            </div>
+          </div>
+
+          <p id="start-status" class="status" role="status"></p>
+        </section>
+
+        <section class="card" id="gh">
+          <div class="card-head">
+            <h2>My GitHub repos</h2>
+            <button id="gh-refresh" type="button" class="small">Refresh</button>
+          </div>
+          <div id="gh-state"></div>
+          <input id="gh-filter" type="search" placeholder="Filter by name" aria-label="Filter your repos by name" hidden>
+          <ul id="gh-repos"></ul>
+          <p id="gh-status" class="status" role="status"></p>
+        </section>
+
+        <section class="card" id="upload">
+          <h2>Upload to GitHub</h2>
+          <div id="up-body"></div>
+          <p id="up-status" class="status" role="status"></p>
+        </section>
+      </div>
+    </div>
+  </section>
+  <!-- The Settings page (the gear in the toolbar). Like the Projects page, it
+       covers the panes without changing them. -->
+  <section id="settings" hidden aria-label="Settings">
+    <div id="settings-box">
+      <div class="page-head">
+        <h1>Settings</h1>
+        <button id="settings-close" type="button" title="Back to the terminals (Esc)">Back to terminals</button>
+      </div>
+      <div class="settings-cards">
+        <section class="card">
+          <h2>Window</h2>
+          <label class="check"><input type="checkbox" id="set-pin">
+            <span>Keep mtos on top of every other window</span></label>
+          <p class="quiet">Pinned, mtos stays in front even when you click another program or the taskbar. The pin
+            in the toolbar does the&nbsp;same.</p>
+        </section>
+        <section class="card">
+          <h2>Approve a command</h2>
+          <p>When Claude Code asks <q>Do you want to proceed?</q> before it runs a Bash or PowerShell command, these
+            keys answer <strong>1.&nbsp;Yes</strong> for&nbsp;you.</p>
+          <div class="keys-row">
+            <kbd id="approve-keys"></kbd>
+            <button id="approve-change" type="button">Change keys</button>
+            <button id="approve-off" type="button">Turn off</button>
+            <button id="approve-default" type="button"></button>
+          </div>
+          <p id="approve-capture" class="capture" hidden>Press the new keys now: at least two of Ctrl, Alt and Shift,
+            then a letter, a digit or an F&nbsp;key. Esc&nbsp;cancels.</p>
+          <fieldset id="approve-where">
+            <legend>Where the keys work</legend>
+            <label class="check"><input type="radio" name="approve-where" id="approve-in-mtos" value="mtos">
+              <span>Only while mtos is the window in&nbsp;front</span></label>
+            <label class="check"><input type="radio" name="approve-where" id="approve-anywhere" value="anywhere">
+              <span>Anywhere in Windows, even while you work in another program (best with the&nbsp;pin)</span></label>
+          </fieldset>
+          <h3>What they answer, and what they don’t</h3>
+          <ul class="rules">
+            <li>Only a <strong>Bash or PowerShell command</strong> question, never a file edit or anything&nbsp;else.</li>
+            <li>Only when the highlight is on <strong>1.&nbsp;Yes</strong>. They press Enter, which picks the highlighted&nbsp;answer.</li>
+            <li>Only a question that has been on screen for a moment, so keys pressed just as a new one appears don’t
+              approve something you haven’t&nbsp;read.</li>
+            <li>The pane you last typed in comes first. Otherwise, if exactly one pane is asking, that one. If several
+              are, click the one you mean&nbsp;first.</li>
+            <li>Never a pane you can’t see: not while a page like this one covers them, behind a zoomed pane, or with
+              mtos&nbsp;minimized.</li>
+          </ul>
+          <p id="settings-status" class="status" role="status"></p>
+        </section>
+      </div>
+    </div>
+  </section>
+  <!-- A short note at the bottom, such as what the approve keys did. -->
+  <div id="toast" role="status" hidden></div>
   <script src="../node_modules/@xterm/xterm/lib/xterm.js"></script>
   <script src="../node_modules/@xterm/addon-fit/lib/addon-fit.js"></script>
   <script src="../dist/renderer.js"></script>

@@ -1,8 +1,10 @@
 // preload.ts: the bridge between the window and the main process.
-// It runs just before the page loads and hands the page exactly nine
-// functions, as window.shells. Because contextIsolation is on, the page gets
-// nothing else: no Node, no Electron, no file access.
-// Every function takes the pane number, so one bridge serves every pane.
+// It runs just before the page loads and hands the page four small sets of
+// functions: window.shells for the panes, window.mtosMode for the Proctor /
+// Terminal switch, and window.projects and window.github for the Projects
+// page. Because contextIsolation is on, the page gets nothing else: no Node,
+// no Electron, no file access.
+// Every pane function takes the pane number, so one bridge serves every pane.
 
 import { contextBridge, ipcRenderer } from 'electron';
 
@@ -28,8 +30,14 @@ contextBridge.exposeInMainWorld('shells', {
   // Tell pane `id`'s process its grid changed size.
   resize: (id: number, cols: number, rows: number) => ipcRenderer.send('shell:resize', id, cols, rows),
 
-  // End pane `id`'s process.
+  // End pane `id`'s process (a sub-agent still at work is stopped).
   kill: (id: number) => ipcRenderer.send('shell:kill', id),
+
+  // Stop the sub-agent in pane `id`, and everything it started.
+  stop: (id: number) => ipcRenderer.send('agent:stop', id),
+
+  // Stop every queued and running sub-agent.
+  stopAll: () => ipcRenderer.send('agent:stop-all'),
 
   // Run `callback` with everything any process prints, and which pane it belongs to.
   onOutput: (callback: (id: number, data: string) => void) => {
@@ -41,14 +49,63 @@ contextBridge.exposeInMainWorld('shells', {
     ipcRenderer.on('shell:exit', (_event, id: number) => callback(id));
   },
 
+  // Run `callback` when a pane's PowerShell is about to be restarted (the
+  // first pane, when a project opens or the mode changes): clear its screen.
+  onReset: (callback: (id: number) => void) => {
+    ipcRenderer.on('shell:reset', (_event, id: number) => callback(id));
+  },
+
   // Run `callback` when you have approved a sub-agent and it needs a pane.
   onAgentApproved: (callback: (agent: ApprovedAgent) => void) => {
     ipcRenderer.on('agent:open', (_event, agent: ApprovedAgent) => callback(agent));
   },
 
-  // Run `callback` when a sub-agent's claude has exited (its pane carries on
-  // as a normal PowerShell). exitCode is null if claude never started.
-  onAgentEnded: (callback: (id: number, exitCode: number | null) => void) => {
-    ipcRenderer.on('agent:ended', (_event, id: number, exitCode: number | null) => callback(id, exitCode));
+  // Run `callback` when a sub-agent's status changes: queued, running,
+  // passed, failed or stopped.
+  onAgentStatus: (callback: (id: number, status: string) => void) => {
+    ipcRenderer.on('agent:status', (_event, id: number, status: string) => callback(id, status));
   },
+});
+
+contextBridge.exposeInMainWorld('mtosSettings', {
+  // The pin and the approve keys, with whether Windows gave mtos the keys.
+  get: () => ipcRenderer.invoke('settings:get'),
+  // Change some of them; main.ts checks every value.
+  set: (patch: unknown) => ipcRenderer.invoke('settings:set', patch),
+  // The approve keys were pressed while another program was in front.
+  onApproveKey: (callback: () => void) => {
+    ipcRenderer.on('approve:key', () => callback());
+  },
+});
+
+contextBridge.exposeInMainWorld('mtosMode', {
+  // Switch to 'proctor' or 'terminal' mode. main.ts asks first if that would
+  // end anything.
+  set: (mode: string) => ipcRenderer.invoke('mode:set', mode),
+});
+
+contextBridge.exposeInMainWorld('projects', {
+  // A project given when mtos started, the open one, the mode, and the recent projects.
+  info: () => ipcRenderer.invoke('project:info'),
+  // Windows' folder picker. The chosen folder, or null.
+  choose: () => ipcRenderer.invoke('project:choose'),
+  // Check a folder, changing nothing.
+  check: (folder: string) => ipcRenderer.invoke('project:check', folder),
+  // Run `git init` in a folder that isn't a git repository.
+  gitInit: (folder: string) => ipcRenderer.invoke('project:git-init', folder),
+  // Open the project. addRules: add the Proctor's rules to its own CLAUDE.md.
+  open: (folder: string, addRules: boolean) => ipcRenderer.invoke('project:open', folder, addRules),
+});
+
+contextBridge.exposeInMainWorld('github', {
+  // Your GitHub repos, through the GitHub CLI (or why they can't be listed).
+  repos: () => ipcRenderer.invoke('github:repos'),
+  // Clone one of them: main.ts asks where to put it. Returns the new folder.
+  clone: (fullName: string) => ipcRenderer.invoke('github:clone', fullName),
+  // The open project's remotes, branch, and commits that aren't pushed.
+  status: () => ipcRenderer.invoke('github:status'),
+  // Push the branch (main.ts asks you to confirm first).
+  push: (remote: string | null) => ipcRenderer.invoke('github:push', remote),
+  // Create a GitHub repository and push to it (main.ts asks you to confirm first).
+  create: (name: string, visibility: string) => ipcRenderer.invoke('github:create', name, visibility),
 });

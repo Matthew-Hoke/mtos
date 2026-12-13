@@ -17,6 +17,7 @@ interface ApprovalShown {
   readOnly: boolean;
   edits: string[];
   model: string | null;
+  check: string | null;
   task: string;
 }
 
@@ -101,6 +102,14 @@ interface ApprovalShown {
         list.append(item);
       }
       edits.append(list);
+    }
+    const check = byId('check');
+    if (info.check) {
+      const command = document.createElement('code');
+      command.textContent = info.check;
+      check.append(command, plain(' must succeed for it to pass. It runs from the project folder after Claude Code exits.'));
+    } else {
+      check.append(plain('None: it passes when Claude Code exits normally.'));
     }
     if (info.model) byId('model').textContent = info.model;
     else byId('model').append(plain("Claude Code's default"));

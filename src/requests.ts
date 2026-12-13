@@ -11,7 +11,8 @@
 //   3. if any check fails, write the reasons to .agent-terminal/results/
 //      and open nothing;
 //   4. otherwise ask you in the approval window (approval.ts), look at the
-//      folder once more, and only then open the sub-agent.
+//      folder once more, and only then open the sub-agent's pane. (main.ts
+//      then starts it, or queues it if two are already running.)
 
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import * as fs from 'node:fs';
@@ -29,6 +30,7 @@ export interface AgentRequest {
   owns: string[]; // absolute paths, inside the project
   readOnly: boolean;
   model: string | null; // a model name for claude's --model, or null for its default
+  check: string | null; // a command that must succeed for it to pass, such as "npm test"
 }
 
 // Who a key belongs to. Every pane's process gets its own secret key.
@@ -40,14 +42,14 @@ export interface GatekeeperOptions {
   getWindow(): BrowserWindow | null;
   paneKeys(): { key: string; role: Exclude<KeyOwner, undefined> }[]; // every open pane's key
   // (The keys never leave main.ts and the panes' own processes.)
-  runningAgents(): AgentRequest[]; // includes approved ones whose pane is still opening
+  runningAgents(): AgentRequest[]; // queued and running, and approved ones whose pane is still opening
   hasRoomForPane(): boolean;
   openAgent(request: AgentRequest): void;
 }
 
-const MAX_AGENTS = 2;
 const MAX_NAME_LENGTH = 40;
 const MAX_TASK_LENGTH = 2000;
+const MAX_CHECK_LENGTH = 500;
 // Control characters could hide terminal escape codes in a pane's title or output.
 const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/;
 const CONTROL_CHARS_EXCEPT_LINES = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/;
@@ -67,7 +69,10 @@ const INVISIBLE =
   /[\p{Cf}\p{Cn}\p{Co}\p{Cs}\p{Zl}\p{Zp}\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\ufe00-\ufe0f\uffa0\u{e0100}-\u{e01ef}]/u;
 const MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._\[\]-]{0,63}$/;
 
-export function startGatekeeper(opts: GatekeeperOptions): void {
+// Starts watching the project's requests folder. Returns a function that stops
+// watching (when another project is opened, or in Terminal mode). A request
+// already being looked at still gets its answer.
+export function startGatekeeper(opts: GatekeeperOptions): () => void {
   const requestsDir = path.join(opts.projectRoot, '.agent-terminal', 'requests');
   fs.mkdirSync(requestsDir, { recursive: true });
   fs.mkdirSync(path.join(opts.projectRoot, '.agent-terminal', 'results'), { recursive: true });
@@ -78,15 +83,23 @@ export function startGatekeeper(opts: GatekeeperOptions): void {
 
   // One request at a time: while a dialog is open, new files wait their turn.
   let busy = false;
-  setInterval(async () => {
-    if (busy) return;
+  let stopped = false;
+  const timer = setInterval(async () => {
+    if (busy || stopped) return;
     busy = true;
     try {
-      for (const file of listRequests(requestsDir)) await handleRequest(opts, requestsDir, file, usedNonces);
+      for (const file of listRequests(requestsDir)) {
+        if (stopped) break;
+        await handleRequest(opts, requestsDir, file, usedNonces);
+      }
     } finally {
       busy = false;
     }
   }, 1000);
+  return () => {
+    stopped = true;
+    clearInterval(timer);
+  };
 }
 
 // Which pane's key made this signature, if any. A signature is
@@ -216,6 +229,19 @@ function checkRequest(
     else reasons.push('"model" must be a model name such as "opus" or "claude-sonnet-5-5" (letters, digits, - . _ [ ])');
   }
 
+  // An optional check: one line of plain text that cmd.exe runs from the
+  // project's top folder after claude exits. Only for sub-agents that edit.
+  let check: string | null = null;
+  if (r.check !== undefined && r.check !== null) {
+    const c = typeof r.check === 'string' ? r.check.trim() : '';
+    if (!c) reasons.push('"check" must be a command, such as "npm test", or left out');
+    else if (c.length > MAX_CHECK_LENGTH) reasons.push(`"check" is longer than ${MAX_CHECK_LENGTH} characters`);
+    else if (CONTROL_CHARS.test(c)) reasons.push('"check" must be one line, with no control characters');
+    else if (invisibleIn(c)) reasons.push(invisibleReason('"check"', invisibleIn(c)!));
+    else if (readOnly) reasons.push('a readOnly sub-agent cannot have a "check": a check is a command, and read-only sub-agents run no commands');
+    else check = c;
+  }
+
   // The folder it works in: an existing folder inside the project.
   let folder: string | null = null;
   let folderId: string | null = null;
@@ -254,23 +280,23 @@ function checkRequest(
     if (!readOnly && r.owns.length === 0) reasons.push('"owns" is empty: list the paths it will edit, or set "readOnly" to true');
   }
 
-  // The sub-agents already running: no shared paths, at most two, and room on screen.
+  // The sub-agents already queued or running: no shared paths, and room on
+  // screen. (A third one isn't refused: it waits in the queue.)
   const running = opts.runningAgents();
   for (const mine of owns) {
     for (const agent of running) {
       for (const theirs of agent.owns) {
         if (isInsideOrSame(mine, theirs) || isInsideOrSame(theirs, mine)) {
-          reasons.push(`"owns" path ${show(root, mine)} overlaps ${show(root, theirs)}, owned by running sub-agent "${agent.name}"`);
+          reasons.push(`"owns" path ${show(root, mine)} overlaps ${show(root, theirs)}, owned by sub-agent "${agent.name}", which is queued or running`);
         }
       }
     }
   }
-  if (running.length >= MAX_AGENTS) reasons.push(`${running.length} sub-agents are already running (at most ${MAX_AGENTS}); wait for one to end`);
-  else if (!opts.hasRoomForPane()) reasons.push('there is no room for another pane (6 small panes are open); ask matt to close one');
+  if (!opts.hasRoomForPane()) reasons.push('there is no room for another pane (6 small panes are open); ask matt to close one');
   if (!opts.claudePath) reasons.push('claude.exe was not found on PATH');
 
   if (reasons.length > 0 || !folder || !folderId) return { reasons, name: shownName };
-  return { request: { file, name, task, folder, folderId, owns, readOnly, model }, reasons, name: shownName };
+  return { request: { file, name, task, folder, folderId, owns, readOnly, model, check }, reasons, name: shownName };
 }
 
 // The first invisible or direction-changing character in a text, as
@@ -362,13 +388,16 @@ async function askToApprove(win: BrowserWindow | null, request: AgentRequest, ro
     readOnly: request.readOnly,
     edits: request.owns.map((p) => show(root, p)),
     model: request.model,
+    check: request.check,
     task: request.task,
   });
 }
 
 // Writes the outcome next to the request's name in .agent-terminal/results/.
-// Statuses: rejected (with reasons), denied, approved, ended. A request can go
-// from approved to rejected if its folder changed before the sub-agent started.
+// Statuses: rejected (with reasons), denied, approved, queued, running, then
+// passed, failed or stopped (written by main.ts, with the check and the
+// changes). A request can go from approved to rejected if its folder changed
+// before the sub-agent started.
 export function writeResult(root: string, requestFile: string, result: Record<string, unknown>): void {
   try {
     const target = path.join(root, '.agent-terminal', 'results', path.basename(requestFile));

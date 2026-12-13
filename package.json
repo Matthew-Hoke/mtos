@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "A Windows desktop terminal app, built one step at a time.",
   "private": true,
-  "main": "dist/main.js",
+  "main": "launch.cjs",
   "scripts": {
     "build": "tsc",
     "start": "tsc && electron ."

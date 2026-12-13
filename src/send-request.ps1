@@ -25,8 +25,11 @@ try {
     if ($Name.EndsWith('.json')) { $Name = $Name.Substring(0, $Name.Length - 5) }
     $key = $env:AGENT_TERMINAL_KEY
     $project = $env:AGENT_TERMINAL_PROJECT
-    if (-not $key -or -not $project) { throw 'this is not an mtos pane (no AGENT_TERMINAL_KEY or AGENT_TERMINAL_PROJECT)' }
-    if ($env:AGENT_TERMINAL_ROLE -ne 'proctor') { throw 'only the Proctor can send requests' }
+    if (-not $key) { throw 'this is not an mtos pane (no AGENT_TERMINAL_KEY)' }
+    if ($env:AGENT_TERMINAL_ROLE -ne 'proctor') { throw 'only the Proctor can send requests (in Terminal mode there is no Proctor)' }
+    if (-not $project) {
+        throw 'no project is open in mtos, so sub-agents are off. Open a project to use sub-agents: click the house at the top left of mtos and pick one'
+    }
 
     $appFolder = Join-Path $project '.agent-terminal'
     $draft = Join-Path (Join-Path $appFolder 'drafts') "$Name.json"
@@ -60,7 +63,7 @@ try {
     Move-Item -LiteralPath "$target.tmp" -Destination $target -Force
     Remove-Item -LiteralPath $draft -Force
 
-    Write-Output "Sent .agent-terminal/requests/$Name.json. The outcome will be in .agent-terminal/results/$Name.json."
+    Write-Output "Sent .agent-terminal/requests/$Name.json. The outcome will be in .agent-terminal/results/$Name.json, and when the sub-agent ends, a summary in .agent-terminal/results/$Name.summary.md."
     exit 0
 } catch {
     Write-Output "Not sent: $($_.Exception.Message)"

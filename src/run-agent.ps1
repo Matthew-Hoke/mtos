@@ -3,7 +3,8 @@
 # agent-terminal copies this file to <project>\.agent-terminal\run-agent.ps1
 # before every launch, so edits to that copy never run. It is started as:
 #   powershell.exe -NoLogo -NoExit -ExecutionPolicy RemoteSigned -File run-agent.ps1 -TaskFile <task file>
-# When claude exits, this script ends and -NoExit leaves a normal PowerShell
+# When claude exits, this script runs the request's check (if it has one, and
+# claude exited normally), then ends, and -NoExit leaves a normal PowerShell
 # prompt in the pane.
 #
 # The task never goes through PowerShell's parser or a shell: it is read from
@@ -14,6 +15,7 @@ param([Parameter(Mandatory = $true)][string]$TaskFile)
 $ErrorActionPreference = 'Stop'
 $exitCode = $null
 $folderChanged = $false
+$checkResult = 'none'   # none (no check), skipped, passed, failed:<code>, timeout or error
 
 # Set by the app for this pane only. Removed again before claude starts, so the
 # sub-agent can't read them (and so can't fake its own "ended" signal).
@@ -55,6 +57,7 @@ try {
     $hash = ([BitConverter]::ToString($sha.ComputeHash($bytes)) -replace '-', '').ToLowerInvariant()
     if (-not $taskHash -or $hash -ne $taskHash) { throw 'the task file changed after the app wrote it' }
     $job = [Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json
+    if ($job.check) { $checkResult = 'skipped' }   # until it runs
 
     # The argument list: the task, then normal ("manual") permission mode, which
     # asks you before each edit or command.
@@ -107,14 +110,62 @@ try {
     $proc = [Diagnostics.Process]::Start($start)
     $proc.WaitForExit()
     $exitCode = $proc.ExitCode
+
+    # The check: a command that proves the work is done, such as npm test. It
+    # runs only if claude exited normally, from the project's top folder, in
+    # Command Prompt (cmd.exe /d: without its AutoRun settings; /s /c: run the
+    # text between the outer quotes exactly as written). You saw and approved
+    # this exact command. If it runs too long, it and everything it started
+    # are ended.
+    if ($job.check -and $exitCode -eq 0) {
+        Write-Host ''
+        Write-Host "Running its check: $($job.check)" -ForegroundColor DarkGray
+        if ($endNonce) { [Console]::Write([char]27 + ']7717;check-start;' + $endNonce + [char]7) }
+        try {
+            $check = New-Object System.Diagnostics.ProcessStartInfo
+            $check.FileName = Join-Path $env:SystemRoot 'System32\cmd.exe'
+            $check.Arguments = '/d /s /c "' + [string]$job.check + '"'
+            $check.UseShellExecute = $false
+            $check.WorkingDirectory = [string]$job.checkFolder
+            $seconds = [int]$job.checkTimeoutSeconds
+            if ($seconds -le 0) { $seconds = 600 }
+            $checkProc = [Diagnostics.Process]::Start($check)
+            if ($checkProc.WaitForExit($seconds * 1000)) {
+                $checkProc.WaitForExit()   # and let its output finish
+                $checkResult = if ($checkProc.ExitCode -eq 0) { 'passed' } else { "failed:$($checkProc.ExitCode)" }
+            } else {
+                $checkResult = 'timeout'
+                # taskkill /T ends the check and everything it started.
+                $kill = New-Object System.Diagnostics.ProcessStartInfo
+                $kill.FileName = Join-Path $env:SystemRoot 'System32\taskkill.exe'
+                $kill.Arguments = "/T /F /PID $($checkProc.Id)"
+                $kill.UseShellExecute = $false
+                $kill.CreateNoWindow = $true
+                $kill.RedirectStandardOutput = $true
+                $kill.RedirectStandardError = $true
+                [void][Diagnostics.Process]::Start($kill).WaitForExit(10000)
+                Write-Host "The check took longer than $seconds seconds, so it was stopped." -ForegroundColor Red
+            }
+        } catch {
+            $checkResult = 'error'
+            Write-Host "Could not run the check: $($_.Exception.Message)" -ForegroundColor Red
+        }
+    }
 } catch {
     Write-Host "Could not run the sub-agent: $($_.Exception.Message)" -ForegroundColor Red
 } finally {
     $how = if ($null -eq $exitCode) { 'it did not start' } else { "exit code $exitCode" }
+    switch -Regex ($checkResult) {
+        '^passed$'  { $how += '; check passed' }
+        '^failed:'  { $how += "; check failed with exit code $($checkResult.Substring(7))" }
+        '^timeout$' { $how += '; check took too long' }
+        '^error$'   { $how += '; check could not run' }
+        '^skipped$' { $how += '; check not run' }
+    }
     Write-Host ''
     Write-Host "-- agent ended ($how). This is a normal PowerShell now: type exit or click x to close it. --" -ForegroundColor DarkGray
     # A hidden signal for the app (an escape sequence the terminal doesn't show):
-    # the sub-agent has ended, so its paths are free again.
+    # the sub-agent has ended, so its paths are free again, and how it went.
     $code = if ($folderChanged) { 'folder-changed' } elseif ($null -eq $exitCode) { 'none' } else { [string]$exitCode }
-    if ($endNonce) { [Console]::Write([char]27 + ']7717;agent-ended;' + $endNonce + ';' + $code + [char]7) }
+    if ($endNonce) { [Console]::Write([char]27 + ']7717;agent-ended;' + $endNonce + ';' + $code + ';' + $checkResult + [char]7) }
 }
