@@ -415,6 +415,20 @@ function createPane(id: number, name: string, agent?: ApprovedAgent): void {
     fontSize: 14,
     scrollback: 5000,
     theme: color ? { ...THEME, cursor: color } : THEME,
+    // Web links in a program's output (http and https only): hovering shows
+    // where one goes, and Ctrl+click opens it in your default browser.
+    // main.ts makes sure it never opens inside mtos.
+    linkHandler: {
+      activate: (event, uri) => {
+        if (event.ctrlKey) window.open(uri);
+      },
+      hover: (_event, uri) => {
+        host.title = `${uri}\nCtrl+click to open it in your browser`;
+      },
+      leave: () => {
+        host.removeAttribute('title');
+      },
+    },
   });
   const fitAddon = new FitAddon.FitAddon();
   term.loadAddon(fitAddon);
@@ -486,9 +500,14 @@ function closePane(id: number): void {
   if (id !== PROCTOR_ID) removePane(id);
 }
 
+// Removes a pane from the page. If you were typing in it (or nothing had the
+// keyboard), the cursor goes to the Proctor. If you were typing somewhere
+// else, it stays there: a pane closing in the background never takes it.
 function removePane(id: number): void {
   const pane = panes.get(id);
   if (!pane) return;
+  const active = document.activeElement;
+  const hadKeyboard = pane.element.contains(active) || !active || active === document.body;
   pane.resizeObserver.disconnect();
   pane.term.dispose();
   pane.element.remove();
@@ -498,7 +517,7 @@ function removePane(id: number): void {
   if (index >= 0) order.splice(index, 1);
   if (zoomedId === id) zoomedId = null;
   applyLayout(); // the panes left behind move up and grow
-  panes.get(PROCTOR_ID)?.term.focus();
+  if (hadKeyboard) panes.get(PROCTOR_ID)?.term.focus();
 }
 
 // The pane whose terminal has the keyboard, if any.
@@ -532,13 +551,31 @@ window.shells.onAgentApproved((agent) => {
   createPane(nextId++, agent.name, agent);
 });
 
-// The toolbar. Pressing a button with the mouse would take the keyboard away
-// from the terminal you were typing in, so the press itself is cancelled; the
-// click still happens.
+// The toolbar. Pressing anything in it with the mouse (a button, the greyed-out
+// +, the logo, the empty bar) would take the keyboard away from the terminal
+// you were typing in, so the press itself is cancelled; a button's click still
+// happens. (styles.css lets presses on the greyed-out + fall through to the
+// bar, because a disabled button swallows them.)
+document.getElementById('toolbar')!.addEventListener('mousedown', (event) => event.preventDefault());
 newPaneButton.addEventListener('click', openPane);
 for (const button of layoutButtons) {
-  button.addEventListener('mousedown', (event) => event.preventDefault());
   button.addEventListener('click', () => setPreset(button.dataset.preset as Preset));
+}
+
+// Nothing dropped on the window does anything. A browser would open a dropped
+// file or link in place of mtos's page (main.ts refuses that too), and a
+// terminal would get dropped text typed into it. Both are stopped here, before
+// any pane sees the drop, and the mouse shows "not allowed".
+for (const type of ['dragenter', 'dragover', 'drop'] as const) {
+  window.addEventListener(
+    type,
+    (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = 'none';
+    },
+    true,
+  );
 }
 
 // The app's own keys, all Ctrl+Shift+something:

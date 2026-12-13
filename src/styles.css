@@ -81,7 +81,9 @@ body {
   cursor: pointer;
 }
 #new-pane:hover { background: #1f1f1f; color: #ff5a1f; }
-#new-pane:disabled { background: transparent; color: #4a4a4a; cursor: default; }
+/* Greyed out at six panes. Presses on it fall through to the toolbar, which
+   cancels them, so clicking it never takes the keyboard from your terminal. */
+#new-pane:disabled { background: transparent; color: #4a4a4a; cursor: default; pointer-events: none; }
 
 /* Every pane, in one grid. renderer.ts sets its rows and columns for the
    chosen layout, and which cell each pane takes. The padding and gap (4px)

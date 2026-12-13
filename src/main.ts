@@ -4,7 +4,7 @@
 // messages through the bridge in preload.ts. Every message carries the
 // number of the pane it belongs to.
 
-import { app, BrowserWindow, ipcMain, Menu, type IpcMainEvent } from 'electron';
+import { app, BrowserWindow, ipcMain, Menu, shell, type IpcMainEvent } from 'electron';
 import { createHash, randomBytes } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -37,6 +37,21 @@ const claudePath = (() => {
 // into the project before every launch, so an edited copy never runs.
 const runAgentSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'run-agent.ps1'));
 const appFolder = path.join(projectRoot, '.agent-terminal');
+
+// The script the Proctor runs to send a request (it signs it with the
+// Proctor's key). It stays in the app's own folder, outside the project, so
+// no sub-agent working in the project can quietly change it.
+const sendRequestScript = path.join(__dirname, '..', 'src', 'send-request.ps1');
+
+// Links from terminal output open in your own browser, and only web links.
+function isWebLink(url: string): boolean {
+  try {
+    const { protocol } = new URL(url);
+    return protocol === 'http:' || protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
 
 // What run-agent.ps1 prints (as an invisible escape sequence) when claude has
 // exited: the pane's secret end-nonce and claude's exit code.
@@ -83,6 +98,23 @@ function createWindow(): void {
   });
 }
 
+// The window only ever shows mtos's own page. Every web page Electron makes
+// (the window, and anything that tries to open another) gets three rules:
+//  - it may not navigate anywhere: not by a link, not by a script, and not
+//    by a file or link dropped on it (which a browser would open);
+//  - it may not open new windows: a web link goes to your default browser
+//    instead, and anything else (files, scripts) is simply refused;
+//  - it may not embed other pages (<webview>).
+app.on('web-contents-created', (_event, contents) => {
+  contents.on('will-navigate', (event) => event.preventDefault());
+  contents.on('will-frame-navigate', (event) => event.preventDefault());
+  contents.on('will-attach-webview', (event) => event.preventDefault());
+  contents.setWindowOpenHandler(({ url }) => {
+    if (isWebLink(url)) void shell.openExternal(url);
+    return { action: 'deny' };
+  });
+});
+
 function sendToPage(channel: string, ...args: unknown[]): void {
   if (win && !win.webContents.isDestroyed()) win.webContents.send(channel, ...args);
 }
@@ -106,6 +138,7 @@ function startProcess(
         AGENT_TERMINAL_ROLE: role,
         AGENT_TERMINAL_KEY: key,
         AGENT_TERMINAL_PROJECT: projectRoot,
+        ...(role === 'proctor' ? { AGENT_TERMINAL_SEND: sendRequestScript } : {}),
         ...agent?.env,
       },
     });
@@ -282,7 +315,7 @@ app.whenReady().then(() => {
     projectRoot,
     claudePath,
     getWindow: () => win,
-    keyOwner: (key) => [...shells.values()].find((shell) => shell.key === key)?.role,
+    paneKeys: () => [...shells.values()].map((shell) => ({ key: shell.key, role: shell.role })),
     runningAgents: () => [
       ...[...shells.values()].flatMap((shell) => (shell.agent && shell.agentRunning ? [shell.agent] : [])),
       ...approved.values(),

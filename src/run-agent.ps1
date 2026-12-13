@@ -56,11 +56,23 @@ try {
     $job = [Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json
 
     # The argument list: the task, then normal ("manual") permission mode, which
-    # asks you before each edit or command. --disallowedTools takes the rest of
-    # the line, so it goes last.
+    # asks you before each edit or command.
     $argList = @([string]$job.task, '--permission-mode', 'manual')
     if ($job.model) { $argList += @('--model', [string]$job.model) }
-    if ($job.readOnly -eq $true) { $argList += @('--disallowedTools', 'Edit,Write,NotebookEdit') }
+    if ($job.readOnly -eq $true) {
+        # Read-only means it can only read and search files in its own folder:
+        #   --restricted         no tools that run commands or code, file tools kept
+        #                        inside its folder, and the allow rules in your
+        #                        settings files don't apply to it;
+        #   --strict-mcp-config  no MCP servers (none are given, so none load);
+        #   --tools              the only built-in tools it gets: Read, Glob, Grep;
+        #   --disallowedTools    and, to be doubly sure, these are refused by name.
+        # --tools and --disallowedTools each take a list, so each gets exactly one
+        # value and they go last.
+        $argList += @('--restricted', '--strict-mcp-config',
+            '--tools', 'Read,Glob,Grep',
+            '--disallowedTools', 'Bash,PowerShell,Edit,Write,NotebookEdit,WebFetch,WebSearch')
+    }
 
     $start = New-Object System.Diagnostics.ProcessStartInfo
     $start.FileName = $claude

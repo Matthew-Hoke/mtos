@@ -21,9 +21,13 @@ stand-in that prints how Claude Code was launched, instead of a real Claude sess
 - **Since step 3:** a sub-agent's pane is a real PowerShell that runs claude through
   `run-agent.ps1`, and stays usable after claude exits. Each sub-agent gets its own colour. The
   app wears the mtos logo and colours.
-- **Layouts (now):** five layouts in the toolbar. In the default one, the Proctor gives up room as
+- **Layouts:** five layouts in the toolbar. In the default one, the Proctor gives up room as
   more panes open. You can also drag the Proctor's edge, make any pane fill the window, and drag
   panes to swap places.
+- **Review fixes (now):** the Proctor's key is never written into any file: requests are *signed*.
+  Read-only sub-agents can only read and search. Web links open in your browser, never inside
+  mtos, and nothing can make the window load another page. A pane closing on its own, or a click
+  on the toolbar, no longer takes the keyboard from the terminal you're typing in.
 
 ## Run it
 
@@ -62,6 +66,17 @@ It learns how from `playground/CLAUDE.md`.
 - **Colours.** The focused pane has an orange edge, and the cursor is orange, like the logo's
   cursor bar. Each sub-agent gets the first free colour of six (blue, green, pink, violet, yellow,
   teal) on its tab, tag, border and cursor, so you can find it at a glance.
+- **The keyboard stays put.** If a pane closes by itself (its PowerShell exits, or a sub-agent's
+  pane ends) while you're typing in another, your typing stays where it was. Only when the pane
+  you were in closes does the keyboard go to the Proctor. Clicking a pane's × counts as being in
+  it, so that one goes to the Proctor too. Clicking the toolbar, the logo or the greyed-out +
+  never moves the keyboard.
+- **Links.** When a program prints a web link (as Claude Code does), hover over it to see where it
+  goes, and **Ctrl+click** to open it in your default browser. A plain click does nothing, so a
+  stray click can't open anything. Only `http` and `https` links open: never files or scripts.
+- **The window only shows mtos.** Nothing can make it load another page: not a link, not a
+  script, and not a file or link dragged onto it. Drops do nothing at all (the mouse shows "not
+  allowed"), and no new windows open.
 
 ### Layouts
 
@@ -94,11 +109,14 @@ same from the keyboard.
 
 ### Sub-agent requests
 
-1. The Proctor writes `playground/.agent-terminal/requests/<something>.json` with `name`, `task`,
-   `folder`, `owns` (paths it will edit), `readOnly`, an optional `model`, and `key`.
+1. The Proctor writes a draft, `playground/.agent-terminal/drafts/<something>.json`, with `name`,
+   `task`, `folder`, `owns` (paths it will edit), `readOnly` and an optional `model`. Then it runs
+   `send-request.ps1` (its path is in `AGENT_TERMINAL_SEND`), which signs the draft with the
+   Proctor's key and moves it to `requests/` as `{ body, nonce, sig }`. The key itself is never
+   written down.
 2. Once a second the app reads new requests, deleting each file as it reads it.
 3. It checks:
-   - the key is the Proctor's;
+   - the signature was made with the Proctor's key, and this request wasn't sent before;
    - `folder` and `owns` are inside the project;
    - no `owns` path overlaps a running sub-agent's;
    - at most 2 sub-agents are running;
@@ -110,8 +128,8 @@ same from the keyboard.
 6. **Approve** opens a pane running
    `powershell.exe -NoLogo -NoExit -ExecutionPolicy RemoteSigned -File .agent-terminal\run-agent.ps1 -TaskFile <its task file>`.
    The script starts `claude <task> --permission-mode manual`, plus `--model <model>` if one was
-   asked for, and `--disallowedTools Edit,Write,NotebookEdit` for read-only sub-agents. "Manual"
-   is Claude Code's name for its normal mode, where it asks you before each edit or command.
+   asked for, and the read-only flags (below) for read-only sub-agents. "Manual" is Claude Code's
+   name for its normal mode, where it asks you before each edit or command.
 7. When claude exits, the pane stays: a grey "-- agent ended (exit code N) --" line, then a normal
    PowerShell prompt. The tag turns grey ("ended", or "ended · failed"). The pane keeps its slot
    until you type `exit` or click ×.
@@ -120,10 +138,38 @@ same from the keyboard.
 
 **Why the key:** each pane's process gets its own random key and its role (`proctor`,
 `terminal` or `subagent`) in `AGENT_TERMINAL_KEY` and `AGENT_TERMINAL_ROLE`. A request only counts
-if it carries the Proctor's key. A sub-agent reading its own environment finds a different key,
-so sub-agents can't make requests, even though they share the project folder and read the same
-`CLAUDE.md`. This stops accidents and instruction-following, not a program determined to break in.
-Normal permission mode is the second guard: you see every file it tries to write.
+if it was signed with the Proctor's key. A sub-agent reading its own environment finds a different
+key, so sub-agents can't make requests, even though they share the project folder and read the
+same `CLAUDE.md`. Normal permission mode is the second guard: you see every file it tries to write.
+
+**Why sign instead of sending the key:** the request files sit in the project, where every
+sub-agent works. When they held the key, a sub-agent could read a waiting file (it waits there
+for as long as a dialog is open) and make its own requests. Now a file holds only a *signature*:
+a code worked out from the key and that exact request. It proves the Proctor's key made it, but
+it can't be turned back into the key, it doesn't fit any other request (change one letter and it
+fails), and the same file is refused the second time, so a copy is useless too. That makes it
+safe for anyone to read the requests folder. The other two ways out were weaker:
+- *Moving requests out of the project* only hides them. A sub-agent's shell commands (once you
+  approve them) can read any file you can, wherever it is.
+- *Telling Claude Code not to let sub-agents read `.agent-terminal`* only blocks its file tools.
+  A shell command like `Get-Content` walks straight past such a rule.
+
+The key now exists only in the Proctor's own process, as before, and in `send-request.ps1` while it
+signs. It changes every time mtos starts, so a key from an older transcript is worthless. One way
+in is left: any program running as you could read the Proctor's process, which is review finding
+2 and not fixed yet.
+
+**What read-only means:** a read-only sub-agent gets `--restricted --strict-mcp-config --tools
+Read,Glob,Grep --disallowedTools Bash,PowerShell,Edit,Write,NotebookEdit,WebFetch,WebSearch`:
+- it has three tools, Read, Glob and Grep, which read and search files;
+- `--restricted` also keeps those tools inside its own folder, and makes it skip your settings
+  files, so allow rules and plugins in them don't apply to it;
+- `--strict-mcp-config` with no MCP list means no MCP servers start, so no MCP tools;
+- the deny list names the dangerous tools again, in case a future Claude Code version adds one to
+  the default set.
+
+In a real run (Haiku, 2026-12-12) it listed only Glob, Grep and Read, said it couldn't run a shell
+command, `/mcp` showed no servers, and nothing but `claude.exe` ran under its pane.
 
 **Why the task never touches a command line here:** Windows hands every program a single string
 and lets the program split it into arguments. Windows PowerShell 5.1's `&` operator builds that
@@ -187,19 +233,32 @@ pinned shortcut reopens the app. Git skips `*.lnk`: a shortcut holds this PC's o
   The page never sees or chooses the command.
 - It watches each sub-agent's output for the "claude ended" signal, then writes `ended` to the
   result file and frees the agent's paths. On quit, it ends every process.
+- It gives the Proctor's PowerShell the path of `send-request.ps1` in `AGENT_TERMINAL_SEND`.
+- It keeps the window on mtos's own page: any attempt to go to another page is cancelled. A
+  request to open a new window is always refused. If it was a web link, it goes to your default
+  browser instead (Electron's `shell.openExternal`).
 
 **src/run-agent.ps1** (new): the launcher each sub-agent's PowerShell runs. It:
 1. reads the task file and checks its fingerprint;
 2. builds claude's argument list (task, `--permission-mode manual`, optional `--model`, the
-   read-only flag);
+   read-only flags);
 3. quotes each argument itself and starts claude in the same console;
 4. waits for claude to exit;
 5. prints the "agent ended" line and the hidden signal.
 
 It is ASCII-only, because Windows PowerShell 5.1 misreads UTF-8 scripts that have no byte-order mark.
 
+**src/send-request.ps1** (new): the Proctor's send button. It reads the draft, refuses (and
+deletes) one that holds a `key`, makes a random *nonce* (a one-time number), and signs the
+nonce and the draft with HMAC-SHA256 and the Proctor's key. Then it writes `{ body, nonce, sig }`
+to `requests/` in one go, and deletes the draft. It stays in the app's folder, not the project's,
+so no sub-agent can quietly change it. It runs with the same one-process `-ExecutionPolicy
+RemoteSigned` flag as `run-agent.ps1`, and is ASCII-only for the same reason.
+
 **src/requests.ts**: the gatekeeper. It reads request files, runs every check (collecting all the
 reasons, so the Proctor can fix them in one go), shows the confirm dialog, and writes results.
+- It finds who signed a request by trying each open pane's key, and remembers every nonce, so a
+  copied request is refused. A file holding a `key` is refused outright.
 - Paths are resolved with links followed, so a junction can't point outside the project.
 - Network paths (`\\server\share`) are refused without being touched.
 - A folder overlaps everything inside it, compared without regard to letter case.
@@ -227,15 +286,22 @@ is `onAgentEnded(…)`.
   caught before the terminal sees them, so they never reach PowerShell or Claude Code.
 - Saves the layout in the window's own storage (`localStorage`). A saved value that looks wrong
   is ignored.
+- Web links: Ctrl+click asks for a new window with the link, which main.ts turns into your browser.
+- Cancels every drag-and-drop on the window before any pane sees it.
+- Keyboard: a closing pane hands the keyboard to the Proctor only if it had it. Presses anywhere
+  on the toolbar are cancelled (a button's click still works), so the toolbar never takes it.
 
 **src/index.html**, **src/styles.css**: the page's skeleton and its look: the logo and the layout
 buttons in the toolbar, the orange focus edge, the per-agent colours, the divider. Each layout
 button is a tiny drawing of its layout, in two solid greys (orange for the one in use). When a
 title bar runs short of room, the tag shrinks before the name does. Every grey is a solid colour.
+The greyed-out + lets clicks fall through to the toolbar: a disabled button swallows them, so the
+toolbar could not cancel them and the keyboard was lost.
 
-**playground/CLAUDE.md**: tells the Proctor how to make requests: the fields (now with `model`),
-the checks and the result statuses. It starts with a role check, because sub-agents work in the
-same folder, read this file too, and must not make requests.
+**playground/CLAUDE.md**: tells the Proctor how to make requests: write a draft, then send it with
+`send-request.ps1`; the fields, the checks and the result statuses. It says never to print or copy
+the key. It starts with a role check, because sub-agents work in the same folder, read this file
+too, and must not make requests.
 
 **dist/**: the translated JavaScript that actually runs. `npm start` makes it, and git doesn't save it.
 
@@ -247,8 +313,10 @@ process. The echo comes back as `shell:output` for pane 4 and is drawn in pane 4
 
 ## The trip one sub-agent request takes
 
-1. The Proctor's Claude writes `requests/fix-1.json`.
-2. Within a second, requests.ts reads and deletes it, and the checks pass. You click Approve.
+1. The Proctor's Claude writes `drafts/fix-1.json` and runs `send-request.ps1 -Name fix-1`, which
+   writes the signed `requests/fix-1.json`.
+2. Within a second, requests.ts reads and deletes it, checks the signature, and the other checks
+   pass. You click Approve.
 3. main.ts stores the request under a random ticket and sends the page `agent:open`.
 4. renderer.ts makes a pane in the next free colour and calls `startAgent(5, ticket, cols, rows)`.
 5. main.ts swaps the ticket for the request and writes run-agent.ps1 and the task file. It starts
