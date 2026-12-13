@@ -10,7 +10,8 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as pty from '@lydell/node-pty';
 import { toWindowsCommandLine } from './commandline';
-import { startGatekeeper, writeResult, type AgentRequest } from './requests';
+import { tellNotStarted } from './approval';
+import { folderStillTheSame, startGatekeeper, writeResult, type AgentRequest } from './requests';
 
 // Pane 1 is the Proctor. When its PowerShell ends, the window closes.
 const PROCTOR_ID = 1;
@@ -55,7 +56,7 @@ function isWebLink(url: string): boolean {
 
 // What run-agent.ps1 prints (as an invisible escape sequence) when claude has
 // exited: the pane's secret end-nonce and claude's exit code.
-const AGENT_ENDED = /\x1b\]7717;agent-ended;([0-9a-f]{32});(-?\d+|none)\x07/;
+const AGENT_ENDED = /\x1b\]7717;agent-ended;([0-9a-f]{32});(-?\d+|none|folder-changed)\x07/;
 
 type Role = 'proctor' | 'terminal' | 'subagent';
 
@@ -164,7 +165,8 @@ function startProcess(
     if (signal && signal[1] === shell.endNonce) {
       shell.agentRunning = false;
       shell.tail = '';
-      agentEnded(id, shell.agent, signal[2] === 'none' ? null : Number(signal[2]));
+      if (signal[2] === 'folder-changed') notStartedAtLastLook(id, shell.agent);
+      else agentEnded(id, shell.agent, signal[2] === 'none' ? null : Number(signal[2]));
     }
   });
 
@@ -185,6 +187,16 @@ function agentEnded(id: number, request: AgentRequest, exitCode: number | null, 
   sendToPage('agent:ended', id, exitCode);
 }
 
+// run-agent.ps1's own last look found the folder changed in the moment between
+// the app's check and its PowerShell starting, so claude never ran. The pane
+// stays, showing what changed.
+function notStartedAtLastLook(id: number, request: AgentRequest): void {
+  const reason = 'its folder changed in the moment before claude started (its pane says how)';
+  writeResult(projectRoot, request.file, { status: 'rejected', name: request.name, reasons: [`not started: ${reason}`] });
+  sendToPage('agent:ended', id, null);
+  tellNotStarted(win, request.name, reason);
+}
+
 // Gets an approved sub-agent ready to start: writes the launcher script and
 // the task file, and returns the PowerShell command and the pane's extras.
 // The task travels only inside the task file, never on a command line here.
@@ -197,7 +209,7 @@ function prepareAgent(request: AgentRequest, claude: string) {
   const base = path.basename(request.file, '.json').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 60);
   const taskFile = path.join(tasksFolder, `${base}-${randomBytes(4).toString('hex')}.json`);
   const body = Buffer.from(
-    JSON.stringify({ name: request.name, task: request.task, readOnly: request.readOnly, model: request.model }, null, 2) + '\n',
+    JSON.stringify({ name: request.name, task: request.task, readOnly: request.readOnly, model: request.model, folder: request.folder }, null, 2) + '\n',
     'utf8',
   );
   fs.writeFileSync(taskFile, body);
@@ -263,6 +275,16 @@ ipcMain.on('shell:start-agent', (event, id: unknown, ticket: unknown, cols: unkn
   const request = typeof ticket === 'string' ? approved.get(ticket) : undefined;
   if (!request || !claudePath) return;
   approved.delete(ticket as string);
+  // The last look at its folder, right before it starts: it must still be the
+  // same real folder, inside the project (see folderStillTheSame). If not,
+  // nothing runs, and the pane the page made for it goes away.
+  const changed = folderStillTheSame(projectRoot, request);
+  if (changed) {
+    writeResult(projectRoot, request.file, { status: 'rejected', name: request.name, reasons: [`not started: ${changed}`] });
+    sendToPage('shell:exit', id, null);
+    tellNotStarted(win, request.name, changed);
+    return;
+  }
   let launch: ReturnType<typeof prepareAgent>;
   try {
     launch = prepareAgent(request, claudePath);
@@ -272,6 +294,7 @@ ipcMain.on('shell:start-agent', (event, id: unknown, ticket: unknown, cols: unkn
     return;
   }
   // The arguments are the app's own paths; run-agent.ps1 reads the task itself.
+  // It starts in the folder's real path, just checked.
   startProcess(id, cols as number, rows as number, 'subagent', 'powershell.exe', toWindowsCommandLine(launch.args), request.folder, {
     request,
     env: launch.env,

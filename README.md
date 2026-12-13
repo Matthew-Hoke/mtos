@@ -121,20 +121,64 @@ same from the keyboard.
    - no `owns` path overlaps a running sub-agent's;
    - at most 2 sub-agents are running;
    - there is room for a pane;
-   - the name and task hold no control characters, and `model` is a plain model name.
+   - the name and task hold no control characters, and `model` is a plain model name;
+   - the name, task, folder and paths hold no invisible or direction-changing characters (below).
 4. If a check fails, it writes the reasons to `.agent-terminal/results/<same name>` and opens nothing.
-5. If they all pass, you get a dialog with the task, the paths and the model. Enter and Esc both
+5. If they all pass, an approval window opens over mtos (below). Enter, Esc and closing it all
    mean **Deny**.
-6. **Approve** opens a pane running
+6. Right after you click Approve, right before its PowerShell starts, and right before claude
+   starts, its folder is looked at again (below). If it changed, nothing starts and you get a short
+   message.
+7. **Approve** opens a pane running
    `powershell.exe -NoLogo -NoExit -ExecutionPolicy RemoteSigned -File .agent-terminal\run-agent.ps1 -TaskFile <its task file>`.
    The script starts `claude <task> --permission-mode manual`, plus `--model <model>` if one was
    asked for, and the read-only flags (below) for read-only sub-agents. "Manual" is Claude Code's
    name for its normal mode, where it asks you before each edit or command.
-7. When claude exits, the pane stays: a grey "-- agent ended (exit code N) --" line, then a normal
+8. When claude exits, the pane stays: a grey "-- agent ended (exit code N) --" line, then a normal
    PowerShell prompt. The tag turns grey ("ended", or "ended · failed"). The pane keeps its slot
    until you type `exit` or click ×.
-8. The result file says `denied` or `approved`, and later `ended` with claude's `exitCode`. From
-   then on, its `owns` paths are free again.
+9. The result file says `denied` or `approved`, and later `ended` with claude's `exitCode`. From
+   then on, its `owns` paths are free again. If the folder changed after you approved, `approved`
+   is followed by `rejected`, with a reason starting "not started:".
+
+**The approval window (review fix 4):** it used to be a Windows message box, which crammed
+everything into one block of text. A long task pushed the folder and the paths off the bottom,
+where you couldn't see them, and the box didn't scroll. Now it is a small window of mtos's own:
+- **Works in**, **Will edit** and **Model** come first, at the top, and always stay in view.
+- Below them, the task sits in its own box, exactly as the sub-agent gets it: the same characters,
+  with line breaks and tabs kept, and long lines wrapped instead of cut off. The box scrolls when
+  the task is long, and its heading says how many characters and lines it has.
+- **Approve** stays greyed out until you've scrolled to the end of the task, so the last lines
+  can't hide something you never saw. **Deny** holds the keyboard, and Enter and Esc both deny,
+  so nothing is approved by a key pressed out of habit.
+- The text goes in as plain text, never as web code, so nothing in a task can change the window.
+
+**Invisible characters:** some Unicode characters don't show, or change how the text around them
+shows. U+202E, for example, makes the rest of a line read right to left, so a window could show
+`delete nothing` while the sub-agent reads something else. Zero-width spaces and joiners,
+invisible "tag" letters, odd spaces that look normal, and line separators can do the same in
+smaller ways. A request with any of them in its name, task, folder or paths is refused before you
+see it, with the character's code and position, so the Proctor can send it again in plain text.
+Ordinary letters from any language, accents and symbols are still fine.
+
+**Why look at the folder again (review fix 5):** the checks run when the request arrives, but the
+approval window may stay open for minutes. In that time, the folder could be swapped for a link
+(a junction) that leads somewhere else, even outside the project, and the sub-agent would start
+there. So the app notes which folder on disk it checked (its volume and file number), and looks
+again right after you click Approve, and once more right before the PowerShell starts. Each time it
+follows every link to the folder's real path. It refuses to start if the folder:
+- no longer exists;
+- now leads outside the project;
+- now leads to a different place inside it;
+- was deleted and made again under the same name (a different folder, so a different number).
+
+The PowerShell then starts in that real, just-checked path. From that moment Windows itself guards
+it: while a program runs in a folder, that folder, and every folder above it, can't be renamed or
+deleted (tested: Windows refuses with "busy" and "not permitted"). That leaves a gap of a few
+thousandths of a second, between the app's last look and PowerShell starting. So `run-agent.ps1`
+takes one more look from inside the folder, right before it starts claude: it must be in exactly
+the folder the app checked, with no link anywhere in its path. If not, claude never starts, the
+pane says what changed, and the result says `rejected`.
 
 **Why the key:** each pane's process gets its own random key and its role (`proctor`,
 `terminal` or `subagent`) in `AGENT_TERMINAL_KEY` and `AGENT_TERMINAL_ROLE`. A request only counts
@@ -226,6 +270,8 @@ pinned shortcut reopens the app. Git skips `*.lnk`: a shortcut holds this PC's o
   cmd.exe, where `&` and `|` are commands.
 - It starts the gatekeeper. When you approve a request, it gives the page a *ticket*. The page
   hands the ticket back with a pane number. Only then does main.ts:
+  - look at the folder again; if it changed, it writes `rejected`, removes the pane and tells
+    you, and nothing runs;
   - rewrite `.agent-terminal\run-agent.ps1` from its own copy, so an edited copy never runs;
   - write the task to `.agent-terminal\tasks\<request>-<random>.json`;
   - start the PowerShell.
@@ -240,11 +286,14 @@ pinned shortcut reopens the app. Git skips `*.lnk`: a shortcut holds this PC's o
 
 **src/run-agent.ps1** (new): the launcher each sub-agent's PowerShell runs. It:
 1. reads the task file and checks its fingerprint;
-2. builds claude's argument list (task, `--permission-mode manual`, optional `--model`, the
+2. takes the last look at its folder (above): exactly the folder the app checked, with no link in
+   its path, or it stops there and claude never starts;
+3. builds claude's argument list (task, `--permission-mode manual`, optional `--model`, the
    read-only flags);
-3. quotes each argument itself and starts claude in the same console;
-4. waits for claude to exit;
-5. prints the "agent ended" line and the hidden signal.
+4. quotes each argument itself and starts claude in the same console;
+5. waits for claude to exit;
+6. prints the "agent ended" line and the hidden signal (which says `folder-changed` if step 2
+   stopped it).
 
 It is ASCII-only, because Windows PowerShell 5.1 misreads UTF-8 scripts that have no byte-order mark.
 
@@ -256,14 +305,33 @@ so no sub-agent can quietly change it. It runs with the same one-process `-Execu
 RemoteSigned` flag as `run-agent.ps1`, and is ASCII-only for the same reason.
 
 **src/requests.ts**: the gatekeeper. It reads request files, runs every check (collecting all the
-reasons, so the Proctor can fix them in one go), shows the confirm dialog, and writes results.
+reasons, so the Proctor can fix them in one go), asks you in the approval window, and writes results.
 - It finds who signed a request by trying each open pane's key, and remembers every nonce, so a
   copied request is refused. A file holding a `key` is refused outright.
 - Paths are resolved with links followed, so a junction can't point outside the project.
 - Network paths (`\\server\share`) are refused without being touched.
 - A folder overlaps everything inside it, compared without regard to letter case.
-- New: the optional `model`, and no control characters in `name` or `task`. Those could hide
-  terminal escape codes.
+- The optional `model`, and no control characters in `name` or `task`. Those could hide terminal
+  escape codes.
+- New: no invisible or direction-changing characters in the name, task, folder or paths. The list
+  is Unicode's "format" characters (direction controls, zero-width characters, the byte-order mark,
+  soft hyphens, tag letters), unassigned and private-use characters, line and paragraph
+  separators, every space but the plain one, and a handful of blank "fillers" and selectors.
+- New: it remembers which folder on disk it checked, and `folderStillTheSame()` checks it again
+  after Approve. main.ts calls the same check right before the start.
+
+**src/approval.ts** (new): opens the approval window over mtos and waits for your answer. The window
+can't leave its page, has no Node access, and only its own page can answer: an answer from anywhere
+else is ignored. Closing it, or closing mtos, counts as Deny. It also shows the short "not
+started" message when a folder changed after you approved.
+
+**src/approve.html**, **src/approve.css**, **src/approve.ts** (new): the approval window's page, its
+look (the mtos colours, solid greys only, scroll bars that always show) and its script. The script
+fills in the request as plain text, unlocks Approve once you've scrolled to the end, and makes
+Enter and Esc deny.
+
+**src/approve-preload.ts** (new): the approval window's bridge. It gives that page two functions:
+one to receive the request, one to answer. Nothing else.
 
 **src/commandline.ts**: turns an argument list into the single string Windows hands to a program,
 quoting each argument so the program gets back exactly the original list. It now quotes
@@ -316,14 +384,15 @@ process. The echo comes back as `shell:output` for pane 4 and is drawn in pane 4
 1. The Proctor's Claude writes `drafts/fix-1.json` and runs `send-request.ps1 -Name fix-1`, which
    writes the signed `requests/fix-1.json`.
 2. Within a second, requests.ts reads and deletes it, checks the signature, and the other checks
-   pass. You click Approve.
+   pass. The approval window opens; you scroll through the task and click Approve. The folder is
+   still the one it checked.
 3. main.ts stores the request under a random ticket and sends the page `agent:open`.
 4. renderer.ts makes a pane in the next free colour and calls `startAgent(5, ticket, cols, rows)`.
-5. main.ts swaps the ticket for the request and writes run-agent.ps1 and the task file. It starts
-   PowerShell in the requested folder, with role `subagent`, its own key, and three secrets for
+5. main.ts swaps the ticket for the request, checks the folder once more, and writes run-agent.ps1
+   and the task file (which now also names the folder). It starts PowerShell in the folder's real path, with role `subagent`, its own key, and three secrets for
    the script: claude's path, the task's fingerprint and the end code.
-6. run-agent.ps1 checks the task file, removes those secrets from its environment, and starts
-   claude with the quoted argument list.
+6. run-agent.ps1 checks the task file, removes those secrets from its environment, takes its own
+   last look at the folder, and starts claude with the quoted argument list.
 7. You work with claude in the pane. When it exits, the script prints "agent ended" and the
    hidden signal.
 8. main.ts sees the signal and writes `ended`, freeing the paths. The pane carries on as PowerShell.

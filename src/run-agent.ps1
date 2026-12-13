@@ -13,6 +13,7 @@ param([Parameter(Mandatory = $true)][string]$TaskFile)
 
 $ErrorActionPreference = 'Stop'
 $exitCode = $null
+$folderChanged = $false
 
 # Set by the app for this pane only. Removed again before claude starts, so the
 # sub-agent can't read them (and so can't fake its own "ended" signal).
@@ -74,6 +75,28 @@ try {
             '--disallowedTools', 'Bash,PowerShell,Edit,Write,NotebookEdit,WebFetch,WebSearch')
     }
 
+    # The last look at its folder, from inside it, right before claude starts.
+    # While this PowerShell runs in a folder, Windows won't let that folder, or
+    # any folder above it, be renamed or deleted, so where it is now is where
+    # claude will start. It must be exactly the folder the app checked, with no
+    # link (junction or symbolic link) anywhere in its path. The app checked it
+    # a moment before starting this PowerShell; this closes that last moment.
+    $here = (Get-Location).ProviderPath
+    $problem = $null
+    if (-not [string]::Equals($here.TrimEnd('\'), ([string]$job.folder).TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase)) {
+        $problem = "it is in $here, not in $($job.folder)"
+    }
+    $part = $here
+    while (-not $problem -and $part) {
+        $item = Get-Item -LiteralPath $part -Force
+        if ($item.LinkType) { $problem = "$part is now a link ($($item.LinkType)) to $($item.Target -join ', ')" }
+        $part = Split-Path -Parent $part
+    }
+    if ($problem) {
+        $folderChanged = $true
+        throw "its folder changed after you approved it: $problem. Nothing was started."
+    }
+
     $start = New-Object System.Diagnostics.ProcessStartInfo
     $start.FileName = $claude
     $start.Arguments = ($argList | ForEach-Object { ConvertTo-QuotedArgument $_ }) -join ' '
@@ -92,6 +115,6 @@ try {
     Write-Host "-- agent ended ($how). This is a normal PowerShell now: type exit or click x to close it. --" -ForegroundColor DarkGray
     # A hidden signal for the app (an escape sequence the terminal doesn't show):
     # the sub-agent has ended, so its paths are free again.
-    $code = if ($null -eq $exitCode) { 'none' } else { [string]$exitCode }
+    $code = if ($folderChanged) { 'folder-changed' } elseif ($null -eq $exitCode) { 'none' } else { [string]$exitCode }
     if ($endNonce) { [Console]::Write([char]27 + ']7717;agent-ended;' + $endNonce + ';' + $code + [char]7) }
 }

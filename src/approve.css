@@ -1,0 +1,136 @@
+/* approve.css: the approval window. The mtos colours, and only solid greys. */
+
+* { box-sizing: border-box; }
+
+html, body {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+  background: #0a0a0a;
+  color: #ededed;
+  font: 13px/1.45 "Segoe UI", system-ui, sans-serif;
+}
+
+main {
+  flex: 1;
+  min-height: 0; /* lets the task box shrink and scroll instead of the page */
+  display: flex;
+  flex-direction: column;
+  padding: 16px 18px 0;
+}
+
+/* No word left alone on the last line of the window's own text. */
+h1, h2, #note, #hint, dd p { text-wrap: pretty; }
+
+h1 {
+  flex: none;
+  margin: 0 0 12px;
+  font-size: 15px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+/* Works in, Will edit, Model. Scrolls only if a very long list of paths
+   doesn't fit, and then Approve waits until you've scrolled through it too. */
+#where {
+  flex: none;
+  max-height: 40%;
+  overflow: auto;
+  border: 1px solid #2e2e2e;
+  background: #141414;
+  padding: 8px 12px;
+}
+
+dl {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 6px 16px;
+  margin: 0;
+}
+
+dt { color: #8f8f8f; }
+
+dd {
+  margin: 0;
+  font-family: "Cascadia Mono", Consolas, monospace;
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+
+dd ul { margin: 0; padding: 0; list-style: none; }
+dd li::before { content: "\2022  "; color: #8f8f8f; }
+dd p { margin: 0; }
+dd .plain { font-family: "Segoe UI", system-ui, sans-serif; font-size: 13px; color: #8f8f8f; }
+dd .readonly { font-family: "Segoe UI", system-ui, sans-serif; font-size: 13px; color: #c8c8c8; }
+
+h2 {
+  flex: none;
+  margin: 14px 0 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+#task-size { font-weight: 400; color: #8f8f8f; }
+
+/* The task: every character as it is, line breaks and all, wrapped so no
+   line runs off to the side. It takes the room that's left, and scrolls. */
+#task {
+  flex: 1;
+  min-height: 5em;
+  margin: 0;
+  overflow: auto;
+  border: 1px solid #2e2e2e;
+  background: #141414;
+  padding: 8px 12px;
+  font: 12.5px/1.5 "Cascadia Mono", Consolas, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 4;
+}
+
+#note {
+  flex: none;
+  margin: 10px 0 0;
+  color: #8f8f8f;
+}
+
+/* Scroll bars always look like scroll bars, so it's plain there is more. */
+.scroll::-webkit-scrollbar { width: 12px; height: 12px; }
+.scroll::-webkit-scrollbar-track { background: #1a1a1a; }
+.scroll::-webkit-scrollbar-thumb { background: #4a4a4a; border: 2px solid #1a1a1a; }
+.scroll::-webkit-scrollbar-thumb:hover { background: #6e6e6e; }
+.scroll:focus-visible { outline: 2px solid #ff5a1f; outline-offset: -2px; }
+
+footer {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 18px 16px;
+}
+
+#hint {
+  flex: 1;
+  color: #8f8f8f;
+}
+
+button {
+  min-width: 96px;
+  padding: 6px 16px;
+  border: 1px solid #4a4a4a;
+  background: #2a2a2a;
+  color: #ededed;
+  font: inherit;
+  cursor: pointer;
+}
+
+button:hover { background: #3a3a3a; }
+button:focus-visible { outline: 2px solid #ff5a1f; outline-offset: 2px; }
+
+#approve:not(:disabled) { background: #ff5a1f; border-color: #ff5a1f; color: #0a0a0a; font-weight: 600; }
+#approve:not(:disabled):hover { background: #ff7a47; border-color: #ff7a47; }
+#approve:disabled { background: #1a1a1a; border-color: #2e2e2e; color: #5a5a5a; cursor: default; }
