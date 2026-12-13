@@ -11,12 +11,50 @@
 <body>
   <header id="toolbar">
     <img id="logo" src="../assets/wordmark.svg" alt="mtos">
-    <button id="new-pane" title="New terminal (Ctrl+Shift+T)">+</button>
+    <div id="tools">
+      <!-- The five layouts. Each little picture shows the Proctor (P) and the
+           smaller panes (s). renderer.ts marks the one in use. -->
+      <div id="layouts" role="group" aria-label="Layout">
+        <button data-preset="auto" title="Auto: the Proctor shrinks as panes open (Ctrl+Shift+1)">
+          <svg viewBox="0 0 18 14" width="18" height="14" aria-hidden="true">
+            <rect class="p" x="1" y="1" width="9" height="12" rx="1"/>
+            <rect class="s" x="11.5" y="1" width="2.5" height="5.25"/><rect class="s" x="14.5" y="1" width="2.5" height="5.25"/>
+            <rect class="s" x="11.5" y="7.75" width="2.5" height="5.25"/><rect class="s" x="14.5" y="7.75" width="2.5" height="5.25"/>
+          </svg>
+        </button>
+        <button data-preset="focus" title="Focus: a big Proctor, the others in one narrow column (Ctrl+Shift+2)">
+          <svg viewBox="0 0 18 14" width="18" height="14" aria-hidden="true">
+            <rect class="p" x="1" y="1" width="12" height="12" rx="1"/>
+            <rect class="s" x="14.5" y="1" width="2.5" height="3.3"/><rect class="s" x="14.5" y="5.35" width="2.5" height="3.3"/>
+            <rect class="s" x="14.5" y="9.7" width="2.5" height="3.3"/>
+          </svg>
+        </button>
+        <button data-preset="columns" title="Columns: every pane a tall column (Ctrl+Shift+3)">
+          <svg viewBox="0 0 18 14" width="18" height="14" aria-hidden="true">
+            <rect class="p" x="1" y="1" width="6" height="12" rx="1"/>
+            <rect class="s" x="8.5" y="1" width="2.2" height="12"/><rect class="s" x="11.7" y="1" width="2.2" height="12"/>
+            <rect class="s" x="14.9" y="1" width="2.1" height="12"/>
+          </svg>
+        </button>
+        <button data-preset="rows" title="Rows: the Proctor across the top, the others below (Ctrl+Shift+4)">
+          <svg viewBox="0 0 18 14" width="18" height="14" aria-hidden="true">
+            <rect class="p" x="1" y="1" width="16" height="7" rx="1"/>
+            <rect class="s" x="1" y="9" width="4.6" height="4"/><rect class="s" x="6.7" y="9" width="4.6" height="4"/>
+            <rect class="s" x="12.4" y="9" width="4.6" height="4"/>
+          </svg>
+        </button>
+        <button data-preset="grid" title="Grid: every pane the same size (Ctrl+Shift+5)">
+          <svg viewBox="0 0 18 14" width="18" height="14" aria-hidden="true">
+            <rect class="p" x="1" y="1" width="7.5" height="5.5" rx="1"/><rect class="s" x="9.5" y="1" width="7.5" height="5.5"/>
+            <rect class="s" x="1" y="7.5" width="7.5" height="5.5"/><rect class="s" x="9.5" y="7.5" width="7.5" height="5.5"/>
+          </svg>
+        </button>
+      </div>
+      <button id="new-pane" title="New terminal (Ctrl+Shift+T)">+</button>
+    </div>
   </header>
-  <main id="layout">
-    <div id="proctor-column"></div>
-    <div id="side-grid"></div>
-  </main>
+  <!-- Every pane goes in here, as one grid. renderer.ts sets the grid for the chosen layout. -->
+  <main id="layout"></main>
   <script src="../node_modules/@xterm/xterm/lib/xterm.js"></script>
   <script src="../node_modules/@xterm/addon-fit/lib/addon-fit.js"></script>
   <script src="../dist/renderer.js"></script>

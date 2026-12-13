@@ -18,9 +18,12 @@ stand-in that prints how Claude Code was launched, instead of a real Claude sess
 - **Step 3:** the Proctor can request **sub-agents** by writing JSON files. The app checks
   each request, asks you to approve it, and only then opens a pane running Claude Code with the
   task as its prompt.
-- **Since step 3 (now):** a sub-agent's pane is a real PowerShell that runs claude through
+- **Since step 3:** a sub-agent's pane is a real PowerShell that runs claude through
   `run-agent.ps1`, and stays usable after claude exits. Each sub-agent gets its own colour. The
   app wears the mtos logo and colours.
+- **Layouts (now):** five layouts in the toolbar. In the default one, the Proctor gives up room as
+  more panes open. You can also drag the Proctor's edge, make any pane fill the window, and drag
+  panes to swap places.
 
 ## Run it
 
@@ -51,8 +54,7 @@ It learns how from `playground/CLAUDE.md`.
   work in. Git keeps only its `CLAUDE.md`; everything else in it is scratch work.
 - **Opening panes.** Smaller panes are named `Terminal 2`, `Terminal 3` and so on, using the lowest
   free number. The + button turns grey at 6.
-- **Layout.** One smaller pane fills the right column, two stack, three or four make a 2×2, and
-  five or six make three rows of two. The Proctor takes 60% of the width, or all of it when alone.
+- **Layout.** See *Layouts* below. The Proctor fills the window when it's alone.
 - **Closing.** Closing a smaller pane (× or `exit`) ends its PowerShell and anything running in
   it, claude included. Closing the Proctor closes the window and every pane.
 - **Resizing.** Every terminal is refitted, and its process told the new size, whenever its pane
@@ -60,6 +62,35 @@ It learns how from `playground/CLAUDE.md`.
 - **Colours.** The focused pane has an orange edge, and the cursor is orange, like the logo's
   cursor bar. Each sub-agent gets the first free colour of six (blue, green, pink, violet, yellow,
   teal) on its tab, tag, border and cursor, so you can find it at a glance.
+
+### Layouts
+
+The five buttons left of **+** pick how the panes are arranged. **Ctrl+Shift+1** to **5** do the
+same from the keyboard.
+
+| Layout | Keys | What you get |
+|---|---|---|
+| **Auto** (the default) | Ctrl+Shift+1 | The Proctor on the left, the others in a grid on the right. The Proctor gives up room as panes open: 60% of the width with one other pane, 55% with two, 50% with three, 48% with four, 42% with five and 40% with six. |
+| **Focus** | Ctrl+Shift+2 | The Proctor takes 70%. The others stack in one narrow column, so you can keep an eye on them. |
+| **Columns** | Ctrl+Shift+3 | Every pane is a tall column, good for long output. The Proctor's column is twice as wide. Five or six other panes wrap into two rows. |
+| **Rows** | Ctrl+Shift+4 | The Proctor across the top, the others in rows of up to three below it. Good for long lines. |
+| **Grid** | Ctrl+Shift+5 | Every pane is the same size, the Proctor first. |
+
+- **The divider.** In every layout but Grid, the Proctor's edge (right of it, or below it in
+  Rows) is a handle: it turns orange under the mouse. Drag it to make the Proctor bigger or
+  smaller, between 20% and 85% of the room. Double-click it to go back to the layout's own size.
+  Each layout remembers its own drag. In Auto it's remembered as "this much bigger or smaller
+  than normal", so the Proctor still shrinks as panes open.
+- **Zoom.** Double-click a pane's title bar, click its □ button, or press **Ctrl+Shift+Enter**: that
+  pane fills the window and the others are hidden (their programs keep running). Do it again to
+  go back. Opening a new pane (or a sub-agent being approved) ends the zoom, so you see it.
+- **Swap panes.** Drag a smaller pane's title bar onto another smaller pane: they change places.
+  The Proctor stays where its layout puts it.
+- **Remembered.** The layout and your divider drags are saved, and come back the next time you
+  open mtos.
+- **Only one resize per drag.** While you drag the divider, only the orange line moves. The panes
+  resize once, when you let go. Programs like Claude Code redraw on every resize, so this stops
+  them from flickering through dozens of sizes.
 
 ### Sub-agent requests
 
@@ -187,10 +218,20 @@ is `onAgentEnded(…)`.
 - The mtos terminal colours (`#0a0a0a` background, `#ededed` text, `#ff5a1f` cursor).
 - Picks each sub-agent's colour, and mixes a dark solid tint of it for the tab.
 - When a sub-agent ends, turns its tag grey and keeps the pane as a working PowerShell.
+- The layouts. Every pane sits in one CSS grid, and a layout is only a recipe for that grid: how
+  many rows and columns, how big the Proctor's share is, and which cell each pane takes.
+  `applyLayout()` runs the recipe whenever something changes. Changing layout never moves a pane's
+  element on the page, so its terminal and its PowerShell carry on untouched. Each terminal
+  notices its new size by itself and tells its PowerShell.
+- The divider, zoom and swapping, and the app's keys: Ctrl+Shift+T, 1 to 5, and Enter. They're
+  caught before the terminal sees them, so they never reach PowerShell or Claude Code.
+- Saves the layout in the window's own storage (`localStorage`). A saved value that looks wrong
+  is ignored.
 
-**src/index.html**, **src/styles.css**: the page's skeleton and its look: the logo in the toolbar,
-the orange focus edge, the per-agent colours. When a title bar runs short of room, the tag
-shrinks before the name does. Every grey is a solid colour.
+**src/index.html**, **src/styles.css**: the page's skeleton and its look: the logo and the layout
+buttons in the toolbar, the orange focus edge, the per-agent colours, the divider. Each layout
+button is a tiny drawing of its layout, in two solid greys (orange for the one in use). When a
+title bar runs short of room, the tag shrinks before the name does. Every grey is a solid colour.
 
 **playground/CLAUDE.md**: tells the Proctor how to make requests: the fields (now with `model`),
 the checks and the result statuses. It starts with a role check, because sub-agents work in the

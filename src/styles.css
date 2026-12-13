@@ -16,7 +16,7 @@ body {
   flex-direction: column;
 }
 
-/* The bar across the top: the logo on the left, + on the right. */
+/* The bar across the top: the logo on the left; the layouts and + on the right. */
 #toolbar {
   flex: 0 0 34px;
   display: flex;
@@ -32,6 +32,43 @@ body {
   height: 17px;
 }
 
+#tools {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+/* The five layout buttons, as one strip. Each picture is drawn in two solid
+   greys: the Proctor lighter, the smaller panes darker. The layout in use
+   turns orange. */
+#layouts {
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 5px;
+  background: #141414;
+}
+#layouts button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  cursor: pointer;
+}
+#layouts .p { fill: #8f8f8f; }
+#layouts .s { fill: #4a4a4a; }
+#layouts button:hover { background: #262626; }
+#layouts button:hover .p { fill: #ededed; }
+#layouts button:hover .s { fill: #6e6e6e; }
+#layouts button.active { background: #2a1910; }
+#layouts button.active .p { fill: #ff5a1f; }
+#layouts button.active .s { fill: #9a3a16; }
+
 #new-pane {
   width: 28px;
   height: 24px;
@@ -46,33 +83,25 @@ body {
 #new-pane:hover { background: #1f1f1f; color: #ff5a1f; }
 #new-pane:disabled { background: transparent; color: #4a4a4a; cursor: default; }
 
-/* The Proctor's column on the left, the grid of smaller panes on the right. */
+/* Every pane, in one grid. renderer.ts sets its rows and columns for the
+   chosen layout, and which cell each pane takes. The padding and gap (4px)
+   are also in renderer.ts (PAD and GAP), for the divider's maths. */
 #layout {
   flex: 1;
   min-height: 0;
-  display: flex;
+  position: relative;
+  display: grid;
   gap: 4px;
   padding: 4px;
 }
 
-#proctor-column {
-  flex: 1 1 0;
-  min-width: 0;
-  display: flex;
-}
-
-#side-grid {
-  flex: 0 0 40%;
-  min-width: 0;
-  display: grid;
-  gap: 4px;
-}
-/* No smaller panes: hide the grid so the Proctor fills the window. */
-#side-grid:empty { display: none; }
+/* Zoomed: one pane fills the window and the others are hidden. Their
+   programs keep running. */
+#layout.has-zoom > .pane:not(.zoomed) { display: none; }
 
 /* One pane: a title bar (its tab) above the terminal. */
 .pane {
-  flex: 1;
+  position: relative;
   min-width: 0;
   min-height: 0;
   display: flex;
@@ -80,6 +109,24 @@ body {
   background: #0a0a0a;
   border: 1px solid #262626;
 }
+
+/* The divider on the Proctor's edge: right of it, or below it in "rows".
+   It covers the gap between panes and turns orange under the mouse. */
+.divider {
+  display: none;
+  position: absolute;
+  z-index: 5;
+}
+#layout[data-split="x"] .divider { display: block; top: 0; bottom: 0; right: -6px; width: 6px; cursor: col-resize; }
+#layout[data-split="y"] .divider { display: block; left: 0; right: 0; bottom: -6px; height: 6px; cursor: row-resize; }
+.divider:hover,
+.divider.dragging { background: #ff5a1f; }
+
+/* Moving a pane: the one you're dragging, and the one it will swap with. */
+.pane:not(.proctor) .pane-title { cursor: grab; }
+.pane.moving { border-color: #ff5a1f; }
+.pane.moving .pane-title { cursor: grabbing; }
+.pane.drop-target { outline: 2px solid #ff5a1f; outline-offset: -2px; }
 
 .pane-title {
   flex: 0 0 26px;
@@ -147,7 +194,9 @@ body {
   color: #b0b0b0;
 }
 
-.pane-close {
+.pane-close,
+.pane-zoom {
+  flex: 0 0 auto;
   width: 22px;
   height: 20px;
   border: 0;
@@ -159,6 +208,15 @@ body {
   cursor: pointer;
 }
 .pane-close:hover { background: #c42b1c; color: #ffffff; }
+
+/* The zoom button uses Windows' own maximize and restore icons. */
+.pane-zoom {
+  font-family: "Segoe Fluent Icons", "Segoe MDL2 Assets";
+  font-size: 9px;
+}
+.pane-zoom::before { content: "\E922"; }
+.pane.zoomed .pane-zoom::before { content: "\E923"; }
+.pane-zoom:hover { background: #2e2e2e; color: #ededed; }
 
 /* The terminal fills the rest of the pane. */
 .pane-term {
