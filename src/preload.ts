@@ -36,6 +36,9 @@ contextBridge.exposeInMainWorld('shells', {
   // Stop the sub-agent in pane `id`, and everything it started.
   stop: (id: number) => ipcRenderer.send('agent:stop', id),
 
+  // Reopen the ended sub-agent in pane `id`: its conversation continues.
+  reopen: (id: number) => ipcRenderer.send('agent:reopen', id),
+
   // Stop every queued and running sub-agent.
   stopAll: () => ipcRenderer.send('agent:stop-all'),
 
@@ -61,9 +64,10 @@ contextBridge.exposeInMainWorld('shells', {
   },
 
   // Run `callback` when a sub-agent's status changes: queued, running,
-  // passed, failed or stopped.
-  onAgentStatus: (callback: (id: number, status: string) => void) => {
-    ipcRenderer.on('agent:status', (_event, id: number, status: string) => callback(id, status));
+  // passed, failed or stopped; `open`: it said its task is done, and its
+  // Claude Code is still open.
+  onAgentStatus: (callback: (id: number, status: string, open: boolean) => void) => {
+    ipcRenderer.on('agent:status', (_event, id: number, status: string, open?: unknown) => callback(id, status, open === true));
   },
 });
 

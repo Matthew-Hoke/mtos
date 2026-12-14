@@ -16,6 +16,8 @@ interface ApprovalShown {
   worksIn: string;
   readOnly: boolean;
   edits: string[];
+  editsAsk: string[];
+  resumes: string | null;
   model: string | null;
   check: string | null;
   task: string;
@@ -82,7 +84,16 @@ interface ApprovalShown {
   };
 
   window.approval.onShow((info) => {
-    byId('title').textContent = `The Proctor wants to start a sub-agent: ${info.name}`;
+    byId('title').textContent = info.resumes
+      ? `The Proctor wants to reopen a sub-agent: ${info.name}`
+      : `The Proctor wants to start a sub-agent: ${info.name}`;
+    if (info.resumes) {
+      byId('resumes-label').hidden = false;
+      const resumes = byId('resumes');
+      resumes.hidden = false;
+      resumes.textContent = info.resumes;
+      resumes.append(plain(': its conversation continues, and the task below is its next message. Where it works, what it edits and its model are the same as before.'));
+    }
     const worksIn = byId('works-in');
     worksIn.textContent = info.worksIn;
     if (info.worksIn === '.') worksIn.append(plain(' (the project folder itself)'));
@@ -101,8 +112,22 @@ interface ApprovalShown {
         item.textContent = p;
         list.append(item);
       }
-      edits.append(list);
+      const how = document.createElement('p');
+      how.className = 'how';
+      how.textContent = info.editsAsk.length === info.edits.length
+        ? 'Edits to these still ask you each time: their paths have characters Claude Code would read as a pattern.'
+        : 'Edits to these go through without asking you. Every command still asks.';
+      edits.append(list, how);
+      if (info.editsAsk.length > 0 && info.editsAsk.length < info.edits.length) {
+        const ask = document.createElement('p');
+        ask.className = 'how';
+        ask.textContent = `Except ${info.editsAsk.join(', ')}: ${info.editsAsk.length === 1 ? 'its path has' : 'their paths have'} characters Claude Code would read as a pattern, so edits there still ask.`;
+        edits.append(ask);
+      }
     }
+    byId('note').textContent = info.readOnly
+      ? 'It opens in a new pane running Claude Code, which can only read and search files in its folder.'
+      : 'It opens in a new pane running Claude Code. Edits inside the paths above go through without asking; every command, and any other edit, asks you first.';
     const check = byId('check');
     if (info.check) {
       const command = document.createElement('code');

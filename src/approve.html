@@ -14,6 +14,8 @@
     <!-- Where it works and what it may change: always first, above the task. -->
     <section id="where" class="scroll" tabindex="0">
       <dl>
+        <dt id="resumes-label" hidden>Reopens</dt>
+        <dd id="resumes" hidden></dd>
         <dt>Works in</dt>
         <dd id="works-in"></dd>
         <dt>Will edit</dt>
@@ -28,8 +30,8 @@
     <h2>Task, exactly as the sub-agent gets it <span id="task-size"></span></h2>
     <pre id="task" class="scroll" tabindex="0"></pre>
 
-    <p id="note">It opens in a new pane running Claude Code in normal permission mode, so it asks you
-      before each edit or command.</p>
+    <p id="note">It opens in a new pane running Claude Code. Edits inside the paths above go through
+      without asking; every command, and any other edit, asks you first.</p>
   </main>
 
   <footer>

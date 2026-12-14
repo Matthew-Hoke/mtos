@@ -59,10 +59,22 @@ try {
     $job = [Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json
     if ($job.check) { $checkResult = 'skipped' }   # until it runs
 
-    # The argument list: the task, then normal ("manual") permission mode, which
-    # asks you before each edit or command.
-    $argList = @([string]$job.task, '--permission-mode', 'manual')
+    # The argument list: the task (none when you reopen it: it just carries
+    # on), then normal ("manual") permission mode, which asks you before each
+    # command, and before each edit outside its own paths.
+    $argList = @()
+    if ([string]$job.task) { $argList += [string]$job.task }
+    $argList += @('--permission-mode', 'manual')
     if ($job.model) { $argList += @('--model', [string]$job.model) }
+    # Its Claude Code session: a new one with the ID mtos chose, or, when it is
+    # reopened, that same conversation again. (mtos keeps the ID outside the
+    # project, so it can't be swapped for another conversation.)
+    $sessionId = [string]$job.sessionId
+    if ($sessionId -notmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') { throw 'the task file has no valid session ID' }
+    if ($job.resume -eq $true) { $argList += @('--resume', $sessionId) } else { $argList += @('--session-id', $sessionId) }
+    # It is asked to end its last message with a done line when its task is
+    # finished: mtos reads that in its transcript, and runs the check then.
+    if ([string]$job.appendPrompt) { $argList += @('--append-system-prompt', [string]$job.appendPrompt) }
     if ($job.readOnly -eq $true) {
         # Read-only means it can only read and search files in its own folder:
         #   --restricted         no tools that run commands or code, file tools kept
@@ -76,6 +88,16 @@ try {
         $argList += @('--restricted', '--strict-mcp-config',
             '--tools', 'Read,Glob,Grep',
             '--disallowedTools', 'Bash,PowerShell,Edit,Write,NotebookEdit,WebFetch,WebSearch')
+    } else {
+        # A sub-agent that edits: its edits inside the paths you approved go
+        # through without asking (allow rules), and the app's own folder in the
+        # project can't be edited at all (deny rules, which beat allow rules).
+        # Every command still asks. Each rule is one argument; both flags take
+        # a list, so they go last.
+        $deny = @($job.denyEdits | Where-Object { $_ })
+        $allow = @($job.allowEdits | Where-Object { $_ })
+        if ($deny.Count -gt 0) { $argList += @('--disallowedTools') + [string[]]$deny }
+        if ($allow.Count -gt 0) { $argList += @('--allowedTools') + [string[]]$allow }
     }
 
     # The last look at its folder, from inside it, right before claude starts.
@@ -106,7 +128,8 @@ try {
     $start.UseShellExecute = $false          # run it in this console, not a new window
     $start.WorkingDirectory = (Get-Location).Path
 
-    Write-Host "Starting sub-agent $($job.name)..." -ForegroundColor DarkGray
+    if ($job.resume -eq $true) { Write-Host "Reopening sub-agent $($job.name): its conversation continues where it left off..." -ForegroundColor DarkGray }
+    else { Write-Host "Starting sub-agent $($job.name)..." -ForegroundColor DarkGray }
     $proc = [Diagnostics.Process]::Start($start)
     $proc.WaitForExit()
     $exitCode = $proc.ExitCode

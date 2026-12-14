@@ -13,8 +13,8 @@
 // (github.ts); every push or new repository is confirmed here first.
 
 import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, shell, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron';
-import { execFile } from 'node:child_process';
-import { createHash, randomBytes } from 'node:crypto';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -26,9 +26,12 @@ import {
   cloneFolderName, cloneRepo, createRepo, findGh, ghLogin, isFullName, lastLines, listRepos, pushBranch, pushTarget, redactUrl,
   repoNameProblem, repoState, repoVisibility, suggestRepoName, visibilityLabel, INSTALL_GH, SIGN_IN_GH,
 } from './github';
+import { editRules, protectRules } from './permissions';
 import { applyRules, excludeAppFolder, initRepo, inspectProject, loadRecents, rememberProject } from './projects';
-import { folderStillTheSame, startGatekeeper, writeResult, type AgentRequest } from './requests';
+import { folderStillTheSame, ownsOverlap, startGatekeeper, writeResult, type AgentRequest } from './requests';
+import { findSession, rememberSession } from './sessions';
 import { changesIn, plainTail, writeSummary, type Changes } from './summary';
+import { DONE_PROMPT, projectsFolder, watchTranscript, type DoneTurn } from './transcript';
 import { DEFAULT_APPROVE_KEY, DEFAULTS, keyComboProblem, loadSettings, saveSettings, type Settings } from './settings';
 
 // Pane 1 is the Proctor. When its PowerShell ends, the window closes.
@@ -54,6 +57,8 @@ const settingsFile = () => path.join(app.getPath('userData'), 'settings.json');
 const APPROVE_SETTLE_MS = Math.min(Math.max(Number(process.env.MTOS_APPROVE_SETTLE_MS) || 600, 200), 10000);
 const presetProject = process.env.MTOS_PROJECT || process.argv.find((a) => a.startsWith('--project='))?.slice('--project='.length) || null;
 const recentFile = () => path.join(app.getPath('userData'), 'recent-projects.json');
+// mtos's own record of each sub-agent's Claude Code session, for reopening (sessions.ts).
+const sessionsFile = () => path.join(app.getPath('userData'), 'agent-sessions.json');
 const rulesText = () => fs.readFileSync(path.join(APP_DIR, 'src', 'proctor-rules.md'), 'utf8');
 
 // claude.exe and git.exe on PATH. Only a real .exe counts: a claude.cmd
@@ -108,7 +113,8 @@ interface Shell {
 //   queued    waiting for one of the running sub-agents to end
 //   starting  being started (a moment)
 //   running   claude, then its check, are running
-//   passed / failed / stopped   it has ended
+//   passed / failed / stopped   it has ended (or it said its task is done,
+//             and its check ran: then its Claude Code may still be open)
 type AgentStatus = 'queued' | 'starting' | 'running' | 'passed' | 'failed' | 'stopped';
 type StopReason = 'stop' | 'closed' | 'quit' | 'switch' | 'mode';
 
@@ -121,9 +127,24 @@ interface AgentPane {
   before: Changes | null; // its paths when it started
   started: string | null;
   stopping: StopReason | null;
+  sessionId: string | null; // its Claude Code session, chosen when it first starts
+  resume: boolean; // its next start continues that session (after Reopen, or a "resume" request)
+  message: string; // what it gets as its next message: the task, or nothing when you reopen it
+  reopening: boolean;
+  claudeOpen: boolean; // it said its task is done, and its Claude Code is still open for matt
+  said: string | null; // its last message when it said so: its own summary
+  unwatch: (() => void) | null; // stops watching its transcript for the done line
+  doneBusy: boolean; // its check is running after it said done
+  doneAgain: DoneTurn | null; // it said done again meanwhile: run the check once more
+  checkChild: ChildProcess | null; // that check
+  keep: boolean; // you clicked Stop on it while its Claude Code was open: the pane stays
+  lastResult: Record<string, unknown> | null; // what its result file says now
+  finishes: number; // finishAgent calls so far: only the latest one writes its result
 }
 
 const isActive = (a: AgentPane) => a.status === 'queued' || a.status === 'starting' || a.status === 'running';
+// It holds its paths: queued or running, or done with its Claude Code still open.
+const holdsPaths = (a: AgentPane) => isActive(a) || a.claudeOpen;
 
 let win: BrowserWindow | null = null;
 const shells = new Map<number, Shell>(); // pane number -> its process
@@ -288,7 +309,8 @@ function startProcess(
       // Its PowerShell ended while it was still running, and not because you stopped it.
       sendToPage('shell:output', id, '\r\n\x1b[90m-- its PowerShell ended while the sub-agent was running. Click × to close the pane. --\x1b[0m\r\n');
       void finishAgent(id, { exitCode: null, check: null, reason: 'its PowerShell ended while it was running' });
-    } else if (a && (a.status === 'passed' || a.status === 'failed')) {
+    } else if (a && (a.status === 'passed' || a.status === 'failed') && !a.keep) {
+      if (a.claudeOpen) void closeClaude(id, a, 'closed'); // its PowerShell ended under its open Claude Code
       agentPanes.delete(id); // you typed exit in a finished sub-agent's pane: the page closes it
     }
     if (id === PROCTOR_ID) win?.close(); // the Proctor ending closes the window, as in step 1
@@ -330,7 +352,9 @@ const runningCount = () => [...agentPanes.values()].filter((a) => a.status === '
 function setStatus(id: number, a: AgentPane, status: AgentStatus): void {
   a.status = status;
   if (status !== 'starting') sendToPage('agent:status', id, status);
-  if (status === 'queued' || status === 'running') writeResult(a.root, a.request.file, { status, name: a.request.name });
+  if (status === 'queued' || status === 'running') {
+    writeResult(a.root, a.request.file, { status, name: a.request.name, ...(a.sessionId ? { sessionId: a.sessionId } : {}) });
+  }
 }
 
 // Starts queued sub-agents while fewer than MAX_RUNNING are running.
@@ -360,8 +384,10 @@ async function launchAgent(id: number): Promise<void> {
     return;
   }
   let launch: ReturnType<typeof prepareAgent>;
+  a.sessionId ??= randomUUID();
+  const since = Date.now(); // its transcript lines from now on are this run's
   try {
-    launch = prepareAgent(a.request, claudePath, a.root);
+    launch = prepareAgent(a.request, claudePath, a.root, { sessionId: a.sessionId, resume: a.resume, message: a.message });
   } catch (err) {
     sendToPage('shell:output', id, `\r\nCould not prepare the sub-agent: ${(err as Error).message}\r\n`);
     a.status = 'running';
@@ -377,7 +403,184 @@ async function launchAgent(id: number): Promise<void> {
     root: a.root,
   });
   setStatus(id, a, 'running');
-  if (!ok) void finishAgent(id, { exitCode: null, check: null, reason: 'its PowerShell could not start' });
+  if (!ok) {
+    void finishAgent(id, { exitCode: null, check: null, reason: 'its PowerShell could not start' });
+    return;
+  }
+  // Its session exists from now on: any later start continues it, and mtos
+  // remembers it (outside the project) so the Proctor can ask to reopen it.
+  a.resume = true;
+  const r = a.request;
+  rememberSession(sessionsFile(), {
+    project: a.root, request: r.file, name: r.name, sessionId: a.sessionId, folder: r.folder, owns: r.owns, readOnly: r.readOnly, model: r.model, check: r.check, started: a.started,
+  });
+  // Its transcript says when it is done (transcript.ts).
+  a.unwatch?.();
+  a.unwatch = watchTranscript({ projects: projectsFolder(), cwd: r.folder, sessionId: a.sessionId, since }, (turn) => void agentDone(id, turn));
+}
+
+// The sub-agent said its task is done: a turn of its ended with the done line
+// (transcript.ts), and its Claude Code is still open. mtos runs its check now
+// (the same command, from the project's top folder), writes its result and
+// summary, and frees its place among the running ones, so the next queued one
+// starts. It keeps its paths while its Claude Code is open. If matt has it do
+// more and it says done again, the check runs again and the result is rewritten.
+async function agentDone(id: number, turn: DoneTurn): Promise<void> {
+  const a = agentPanes.get(id);
+  if (!a || a.stopping || !(a.status === 'running' || a.claudeOpen) || !shells.get(id)?.agentRunning) return;
+  if (a.doneBusy) {
+    a.doneAgain = turn;
+    return;
+  }
+  a.doneBusy = true;
+  try {
+    for (let next: DoneTurn | null = turn; next; next = a.doneAgain) {
+      a.doneAgain = null;
+      a.said = next.text;
+      a.claudeOpen = true;
+      const ran = a.request.check ? await runCheck(a, a.request.check) : null;
+      // Stopped, closed, or its Claude Code exited meanwhile: that outcome wins.
+      if (a.stopping || agentPanes.get(id) !== a || !a.claudeOpen || !shells.get(id)?.agentRunning) break;
+      await finishAgent(id, { exitCode: null, check: ran ? ran.result : 'none', output: ran?.output, done: true });
+    }
+  } finally {
+    a.doneBusy = false;
+  }
+}
+
+// Runs a done sub-agent's check, as run-agent.ps1 does after claude exits: in
+// Command Prompt without its AutoRun settings, from the project's top folder,
+// stopped (with everything it started) after CHECK_TIMEOUT_SECONDS.
+// Result: passed, failed:<code>, timeout or error, and its last output.
+function runCheck(a: AgentPane, command: string): Promise<{ result: string; output: string }> {
+  return new Promise((resolve) => {
+    const env = { ...process.env };
+    for (const name of Object.keys(env)) if (/^AGENT_TERMINAL_/i.test(name)) delete env[name];
+    let output = '';
+    let timedOut = false;
+    let child: ChildProcess;
+    try {
+      child = spawn(path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'cmd.exe'), ['/d', '/s', '/c', `"${command}"`], {
+        cwd: a.root, env, windowsHide: true, windowsVerbatimArguments: true, stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch {
+      resolve({ result: 'error', output: '' });
+      return;
+    }
+    a.checkChild = child;
+    const keep = (data: Buffer) => {
+      output = (output + data.toString('utf8')).slice(-65536);
+    };
+    child.stdout?.on('data', keep);
+    child.stderr?.on('data', keep);
+    const timer = setTimeout(() => {
+      timedOut = true;
+      if (child.pid) void killTree(child.pid);
+    }, CHECK_TIMEOUT_SECONDS * 1000);
+    const done = (result: string) => {
+      clearTimeout(timer);
+      if (a.checkChild === child) a.checkChild = null;
+      resolve({ result, output });
+    };
+    child.on('error', () => done('error'));
+    child.on('close', (code) => done(timedOut ? 'timeout' : code === 0 ? 'passed' : `failed:${code ?? -1}`));
+  });
+}
+
+// Ends a running check of a done sub-agent, and everything it started.
+function killCheck(a: AgentPane): void {
+  const child = a.checkChild;
+  a.checkChild = null;
+  if (child?.pid) void killTree(child.pid);
+}
+
+// Closes a done sub-agent's Claude Code, which was still open: its Stop
+// button, its pane closing, another project or mode, or mtos closing. Its
+// result (passed or failed) stays; it now says its Claude Code is closed, and
+// its paths are free. After Stop the pane stays, and Reopen continues it.
+async function closeClaude(id: number, a: AgentPane, why: StopReason): Promise<void> {
+  if (!a.claudeOpen) return;
+  a.claudeOpen = false;
+  a.keep = why === 'stop';
+  a.unwatch?.();
+  a.unwatch = null;
+  killCheck(a);
+  const sh = shells.get(id);
+  if (sh) {
+    sh.agentRunning = false;
+    await killTree(sh.proc.pid);
+    if (!sh.killed) {
+      sh.killed = true;
+      try {
+        sh.proc.kill();
+      } catch {
+        // Already gone.
+      }
+    }
+    await Promise.race([sh.exited, new Promise<void>((resolve) => setTimeout(resolve, 3000))]);
+  }
+  if (why === 'stop') {
+    sendToPage('shell:output', id, `\r\n\x1b[90m-- its Claude Code was closed; its result stays "${a.status}". Reopen continues it. --\x1b[0m\r\n`);
+  }
+  sendToPage('agent:status', id, a.status, false);
+  if (a.lastResult) {
+    a.lastResult = { ...a.lastResult, claudeOpen: false };
+    writeResult(a.root, a.request.file, a.lastResult);
+  }
+  startNextQueued();
+}
+
+// Reopen, on an ended sub-agent's pane: the same pane, the same Claude Code
+// conversation (claude --resume), the same folder, paths, model and limits.
+// The checks that matter now run again: its folder must be the very same one,
+// and no queued or running sub-agent may hold its paths. Your click is the
+// approval. Like a new one, it waits in the queue if two are running.
+async function reopenAgent(id: number): Promise<void> {
+  const a = agentPanes.get(id);
+  if (!a || isActive(a) || a.claudeOpen || a.reopening) return;
+  const say = (text: string) => sendToPage('shell:output', id, `\r\n\x1b[90m-- ${text} --\x1b[0m\r\n`);
+  const others = [...agentPanes.values()].filter((o) => o !== a && holdsPaths(o)).map((o) => o.request);
+  const overlap = ownsOverlap(a.root, a.request.owns, [...others, ...[...approved.values()].map((e) => e.request)]);
+  const problem = !a.sessionId || !a.resume ? 'it never started, so there is no conversation to continue'
+    : a.root !== projectRoot ? 'another project is open now'
+    : mode !== 'proctor' ? 'sub-agents are off in Terminal mode'
+    : !claudePath ? 'claude.exe was not found'
+    : overlap.length > 0 ? `${overlap[0]}, which is queued, running or still open`
+    : folderStillTheSame(a.root, a.request);
+  if (problem) {
+    say(`can't reopen: ${problem}`);
+    return;
+  }
+  a.reopening = true;
+  // Its old PowerShell (the prompt left after it ended) goes, quietly: the
+  // pane stays, keeping what it showed.
+  const sh = shells.get(id);
+  if (sh) {
+    sh.replaced = true;
+    sh.agentRunning = false;
+    await killTree(sh.proc.pid);
+    if (!sh.killed) {
+      sh.killed = true;
+      try {
+        sh.proc.kill();
+      } catch {
+        // Already gone.
+      }
+    }
+    await Promise.race([sh.exited, new Promise<void>((resolve) => setTimeout(resolve, 3000))]);
+  }
+  Object.assign(a, { status: 'queued', stopping: null, before: null, started: null, message: '', reopening: false, keep: false, said: null, lastResult: null });
+  say(`reopening ${a.request.name}: its conversation continues where it left off`);
+  // A new PowerShell clears the screen when it starts: first scroll what the
+  // pane showed up into its scrollback, so it is kept.
+  sendToPage('shell:output', id, '\r\n'.repeat(Math.max(1, a.rows)));
+  if (quitting || runningCount() >= MAX_RUNNING) {
+    queue.push(id);
+    setStatus(id, a, 'queued');
+    say(`queued: it starts by itself when one of the ${MAX_RUNNING} running sub-agents ends`);
+  } else {
+    void launchAgent(id);
+  }
 }
 
 interface Outcome {
@@ -386,6 +589,7 @@ interface Outcome {
   output?: string; // what the check printed
   reason?: string; // why it failed, if it wasn't claude or the check
   stopped?: StopReason;
+  done?: boolean; // it said its task is done; claude is still open (check: from runCheck)
 }
 
 const STOP_WHY: Record<StopReason, string> = {
@@ -400,15 +604,22 @@ const STOP_WHY: Record<StopReason, string> = {
 // starts the next queued one, and writes the result and the summary.
 async function finishAgent(id: number, o: Outcome): Promise<void> {
   const a = agentPanes.get(id);
-  if (!a || (!isActive(a) && !(o.stopped && a.status === 'stopped'))) return;
+  if (!a || (!isActive(a) && !a.claudeOpen && !(o.stopped && a.status === 'stopped'))) return;
+  const finish = ++a.finishes;
   const root = a.root;
   const req = a.request;
   const checkFailed = o.check && /^failed:/.test(o.check) ? Number(o.check.slice('failed:'.length)) : null;
+  const checkWhy = o.check === 'timeout' ? `its check took longer than ${CHECK_TIMEOUT_SECONDS} seconds and was stopped`
+    : checkFailed !== null ? `its check failed (exit code ${checkFailed})` : o.check === 'error' ? 'its check could not be run' : 'its check did not run';
   let status: 'passed' | 'failed' | 'stopped';
   let why: string;
   if (o.stopped) {
     status = 'stopped';
     why = STOP_WHY[o.stopped];
+  } else if (o.done) {
+    status = !req.check || o.check === 'passed' ? 'passed' : 'failed';
+    why = !req.check ? 'it said its task is done (it had no check)'
+      : o.check === 'passed' ? 'it said its task is done, and its check succeeded' : `it said its task is done, but ${checkWhy}`;
   } else if (o.exitCode === null) {
     status = 'failed';
     why = o.reason ?? 'Claude Code did not start';
@@ -423,12 +634,18 @@ async function finishAgent(id: number, o: Outcome): Promise<void> {
     why = 'Claude Code exited normally and its check succeeded';
   } else {
     status = 'failed';
-    why = o.check === 'timeout' ? `its check took longer than ${CHECK_TIMEOUT_SECONDS} seconds and was stopped`
-      : checkFailed !== null ? `its check failed (exit code ${checkFailed})` : o.check === 'error' ? 'its check could not be run' : 'its check did not run';
+    why = checkWhy;
+  }
+  // Done: its Claude Code stays open. Otherwise it has exited (or was stopped).
+  a.claudeOpen = !!o.done;
+  if (!o.done) {
+    a.unwatch?.();
+    a.unwatch = null;
+    killCheck(a);
   }
   if (a.status !== 'stopped') {
     a.status = status;
-    sendToPage('agent:status', id, status);
+    sendToPage('agent:status', id, status, a.claudeOpen);
   }
   startNextQueued();
 
@@ -441,21 +658,31 @@ async function finishAgent(id: number, o: Outcome): Promise<void> {
     : null;
 
   const after = await changesIn(gitPath, root, req.owns);
+  // It ended another way while git was asked (it said done, then exited at
+  // once): the later outcome writes the result.
+  if (finish !== a.finishes) return;
   const ended = new Date().toISOString();
   const shown = req.owns.map((p) => path.relative(root, p).split(path.sep).join('/') || '.');
   const summary = writeSummary(root, req.file, {
     name: req.name, status, why, exitCode: o.exitCode, check, readOnly: req.readOnly, owns: shown, before: a.before, after, started: a.started, ended,
+    said: a.said, claudeOpen: a.claudeOpen,
   });
-  writeResult(root, req.file, {
+  a.lastResult = {
     status,
     name: req.name,
     why,
+    ...(a.sessionId ? { sessionId: a.sessionId } : {}),
     exitCode: o.exitCode,
+    claudeOpen: a.claudeOpen,
+    ...(a.said !== null ? { said: a.said } : {}),
     ...(o.reason ? { reasons: [o.reason] } : {}),
     check,
     changes: { files: after.files, stat: after.stat, ...(after.error ? { error: after.error } : {}), alreadyChangedAtStart: a.before?.files ?? [] },
     summary,
-  });
+  };
+  // Not if it was closed while the changes were read: closeClaude wrote that.
+  if (!o.done || a.claudeOpen) writeResult(root, req.file, a.lastResult);
+  else writeResult(root, req.file, (a.lastResult = { ...a.lastResult, claudeOpen: false }));
 }
 
 // run-agent.ps1's own last look found the folder changed in the moment between
@@ -486,6 +713,7 @@ function killTree(pid: number): Promise<void> {
 // claude started, or its check). Its pane stays, marked "stopped".
 async function stopAgent(id: number, why: StopReason): Promise<void> {
   const a = agentPanes.get(id);
+  if (a && !isActive(a) && a.claudeOpen) return closeClaude(id, a, why);
   if (!a || !isActive(a) || a.stopping) return;
   a.stopping = why;
   const index = queue.indexOf(id);
@@ -520,7 +748,7 @@ async function stopAgent(id: number, why: StopReason): Promise<void> {
 // Gets an approved sub-agent ready to start: writes the launcher script and
 // the task file, and returns the PowerShell command and the pane's extras.
 // The task travels only inside the task file, never on a command line here.
-function prepareAgent(request: AgentRequest, claude: string, root: string) {
+function prepareAgent(request: AgentRequest, claude: string, root: string, run: { sessionId: string; resume: boolean; message: string }) {
   const appFolder = path.join(root, '.agent-terminal');
   const tasksFolder = path.join(appFolder, 'tasks');
   fs.mkdirSync(tasksFolder, { recursive: true });
@@ -532,13 +760,20 @@ function prepareAgent(request: AgentRequest, claude: string, root: string) {
   const body = Buffer.from(
     JSON.stringify({
       name: request.name,
-      task: request.task,
+      task: run.message, // empty when you reopen it: it just carries on
+      sessionId: run.sessionId,
+      resume: run.resume, // true: --resume that session; false: start it with --session-id
+      appendPrompt: DONE_PROMPT, // asks it to end with the done line (transcript.ts)
       readOnly: request.readOnly,
       model: request.model,
       folder: request.folder,
       check: request.check,
       checkFolder: root,
       checkTimeoutSeconds: CHECK_TIMEOUT_SECONDS,
+      // Edits inside the paths you approved go through without asking; the
+      // app's own folder in the project can't be edited at all (permissions.ts).
+      allowEdits: request.readOnly ? [] : editRules(request.owns).rules,
+      denyEdits: request.readOnly ? [] : protectRules(appFolder),
     }, null, 2) + '\n',
     'utf8',
   );
@@ -611,7 +846,11 @@ ipcMain.on('shell:start-agent', (event, id: unknown, ticket: unknown, cols: unkn
     return;
   }
   approved.delete(ticket as string);
-  const a: AgentPane = { request: entry.request, root: entry.root, status: 'queued', cols: cols as number, rows: rows as number, before: null, started: null, stopping: null };
+  const a: AgentPane = {
+    request: entry.request, root: entry.root, status: 'queued', cols: cols as number, rows: rows as number, before: null, started: null, stopping: null,
+    sessionId: entry.request.resume, resume: !!entry.request.resume, message: entry.request.task, reopening: false,
+    claudeOpen: false, said: null, unwatch: null, doneBusy: false, doneAgain: null, checkChild: null, keep: false, lastResult: null, finishes: 0,
+  };
   agentPanes.set(id, a);
   if (quitting || runningCount() >= MAX_RUNNING) {
     queue.push(id);
@@ -648,8 +887,11 @@ ipcMain.on('shell:resize', (event, id: unknown, cols: unknown, rows: unknown) =>
 ipcMain.on('shell:kill', (event, id: unknown) => {
   if (!fromOurWindow(event) || !isPaneId(id)) return;
   const a = agentPanes.get(id);
-  if (a && isActive(a)) {
-    void stopAgent(id, 'closed').finally(() => agentPanes.delete(id));
+  if (a && (isActive(a) || a.claudeOpen)) {
+    void stopAgent(id, 'closed').finally(() => {
+      agentPanes.delete(id);
+      void killShell(id);
+    });
     return;
   }
   agentPanes.delete(id);
@@ -660,6 +902,11 @@ ipcMain.on('shell:kill', (event, id: unknown) => {
 // ones are taken out of the queue first, so none starts as the others end.
 ipcMain.on('agent:stop', (event, id: unknown) => {
   if (fromOurWindow(event) && isPaneId(id)) void stopAgent(id, 'stop');
+});
+
+// Reopen, on an ended sub-agent's pane.
+ipcMain.on('agent:reopen', (event, id: unknown) => {
+  if (fromOurWindow(event) && isPaneId(id)) void reopenAgent(id);
 });
 
 ipcMain.on('agent:stop-all', (event) => {
@@ -710,8 +957,8 @@ async function endSubagents(why: 'switch' | 'mode'): Promise<void> {
     approved.delete(ticket);
     writeResult(root, request.file, { status: 'rejected', name: request.name, reasons: [`not started: ${STOP_WHY[why].replace(/ while it was running$/, '')}`] });
   }
-  const active = [...agentPanes].filter(([, a]) => isActive(a)).map(([id]) => id);
-  await Promise.all(active.map((id) => stopAgent(id, why)));
+  const holding = [...agentPanes].filter(([, a]) => holdsPaths(a)).map(([id]) => id);
+  await Promise.all(holding.map((id) => stopAgent(id, why)));
 }
 
 // The programs running in a pane's PowerShell right now (its child processes),
@@ -737,6 +984,10 @@ async function whatWouldEnd(stopsSubagents: boolean): Promise<string[]> {
   const agents = stopsSubagents ? [...[...agentPanes.values()].filter(isActive).map((a) => a.request.name), ...[...approved.values()].map((e) => e.request.name)] : [];
   if (agents.length) {
     lines.push(`Sub-agents still at work: ${agents.join(', ')}. They will be stopped, with everything they started, and their results will say "stopped".`);
+  }
+  const open = stopsSubagents ? [...agentPanes.values()].filter((a) => !isActive(a) && a.claudeOpen).map((a) => a.request.name) : [];
+  if (open.length) {
+    lines.push(`Done sub-agents whose Claude Code is still open: ${open.join(', ')}. Their Claude Code will be closed; their results stay.`);
   }
   const first = shells.get(PROCTOR_ID);
   const programs = first ? await programsRunningIn(first.proc.pid) : [];
@@ -968,9 +1219,9 @@ function startWatching(root: string): () => void {
     claudePath,
     getWindow: () => win,
     paneKeys: () => [...shells.values()].map((sh) => ({ key: sh.key, role: sh.role })),
-    // Every sub-agent that holds its paths: queued, starting or running, and
-    // approved ones whose pane is still opening.
-    runningAgents: () => [...[...agentPanes.values()].filter(isActive).map((a) => a.request), ...[...approved.values()].map((e) => e.request)],
+    // Every sub-agent that holds its paths: queued, starting or running, done
+    // with its Claude Code still open, and approved ones whose pane is still opening.
+    runningAgents: () => [...[...agentPanes.values()].filter(holdsPaths).map((a) => a.request), ...[...approved.values()].map((e) => e.request)],
     // Every smaller pane on the page: terminals, sub-agents (a stopped one's
     // pane stays until you close it), and approved ones still opening.
     hasRoomForPane: () =>
@@ -984,6 +1235,9 @@ function startWatching(root: string): () => void {
       approved.set(ticket, { request, root });
       sendToPage('agent:open', { ticket, name: request.name, readOnly: request.readOnly, model: request.model });
     },
+    findSession: (request) => findSession(sessionsFile(), root, request),
+    // Still open: queued or running, or ended with its pane (and maybe its Claude Code) still there.
+    sessionOpen: (sessionId) => [...agentPanes.values()].some((a) => a.sessionId === sessionId),
   });
 }
 
@@ -1159,7 +1413,7 @@ app.on('window-all-closed', () => {
 // say "stopped".
 app.on('will-quit', (event) => {
   globalShortcut.unregisterAll(); // the keys go back to Windows
-  const active = [...agentPanes].filter(([, a]) => isActive(a)).map(([id]) => id);
+  const active = [...agentPanes].filter(([, a]) => holdsPaths(a)).map(([id]) => id);
   if (quitting || (shells.size === 0 && active.length === 0)) return;
   quitting = true;
   event.preventDefault();

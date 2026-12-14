@@ -111,12 +111,13 @@ interface Window {
     resize(id: number, cols: number, rows: number): void;
     kill(id: number): void;
     stop(id: number): void;
+    reopen(id: number): void;
     stopAll(): void;
     onOutput(callback: (id: number, data: string) => void): void;
     onExit(callback: (id: number) => void): void;
     onReset(callback: (id: number) => void): void;
     onAgentApproved(callback: (agent: ApprovedAgent) => void): void;
-    onAgentStatus(callback: (id: number, status: string) => void): void;
+    onAgentStatus(callback: (id: number, status: string, open: boolean) => void): void;
   };
   mtosSettings: {
     get(): Promise<SettingsView | null>;
@@ -167,6 +168,12 @@ const STATUS_HELP: Record<AgentStatus, string> = {
   stopped: 'You stopped it (or closed mtos). It and everything it started were ended.',
 };
 
+// Said done, with its Claude Code still open in the pane.
+const OPEN_HELP: Partial<Record<AgentStatus, string>> = {
+  passed: 'It said its task is done, and its check (if it had one) succeeded. Its Claude Code is still open: you can keep talking to it here. Stop closes it.',
+  failed: 'It said its task is done, but its check failed. Its Claude Code is still open: you can tell it what to fix here. Stop closes it.',
+};
+
 const isActiveStatus = (s: AgentStatus | null) => s === 'starting' || s === 'queued' || s === 'running' || s === 'waiting';
 
 interface Pane {
@@ -179,6 +186,8 @@ interface Pane {
   status: AgentStatus | null; // a sub-agent's status (null for other panes)
   badge: HTMLElement | null;
   stopButton: HTMLButtonElement | null;
+  reopenButton: HTMLButtonElement | null; // on an ended sub-agent: continue its conversation
+  open: boolean; // it said its task is done, and its Claude Code is still open
   screenCheck: number | null; // a pending look at its screen for a permission prompt
   promptSeen: { sig: string; since: number } | null; // the command question on its screen, and since when
 }
@@ -517,6 +526,7 @@ function createPane(id: number, name: string, agent?: ApprovedAgent): void {
   labelGroup.append(label);
   let badge: HTMLElement | null = null;
   let stopButton: HTMLButtonElement | null = null;
+  let reopenButton: HTMLButtonElement | null = null;
   if (agent) {
     badge = document.createElement('span');
     badge.className = 'pane-status';
@@ -528,6 +538,11 @@ function createPane(id: number, name: string, agent?: ApprovedAgent): void {
     stopButton.className = 'pane-stop';
     stopButton.textContent = 'Stop';
     stopButton.title = `Stop ${name} and everything it started. Its pane stays, so you can read it.`;
+    reopenButton = document.createElement('button');
+    reopenButton.className = 'pane-reopen';
+    reopenButton.textContent = 'Reopen';
+    reopenButton.hidden = true; // shown once it has ended
+    reopenButton.title = `Reopen ${name} where it left off: its conversation continues in this pane, with the same folder, paths and limits.`;
   }
   const zoomButton = document.createElement('button');
   zoomButton.className = 'pane-zoom';
@@ -537,7 +552,7 @@ function createPane(id: number, name: string, agent?: ApprovedAgent): void {
   closeButton.textContent = '×';
   closeButton.title =
     id === PROCTOR_ID ? `Close ${name} (closes the window)` : agent ? `Close ${name} (ends this sub-agent)` : `Close ${name}`;
-  titleBar.append(labelGroup, ...(stopButton ? [stopButton] : []), zoomButton, closeButton);
+  titleBar.append(labelGroup, ...(stopButton ? [stopButton] : []), ...(reopenButton ? [reopenButton] : []), zoomButton, closeButton);
   const host = document.createElement('div');
   host.className = 'pane-term';
   element.append(titleBar, host);
@@ -601,6 +616,7 @@ function createPane(id: number, name: string, agent?: ApprovedAgent): void {
   closeButton.addEventListener('click', () => closePane(id));
   zoomButton.addEventListener('click', () => toggleZoom(id));
   stopButton?.addEventListener('click', () => window.shells.stop(id));
+  reopenButton?.addEventListener('click', () => window.shells.reopen(id));
   const onButton = (event: Event) => !!(event.target as HTMLElement).closest('button');
   // Clicking the title bar puts the cursor in this pane's terminal...
   titleBar.addEventListener('mousedown', (event) => {
@@ -616,7 +632,7 @@ function createPane(id: number, name: string, agent?: ApprovedAgent): void {
     if (!onButton(event)) toggleZoom(id);
   });
 
-  const pane: Pane = { id, name, element, term, resizeObserver, color, status: null, badge, stopButton, screenCheck: null, promptSeen: null };
+  const pane: Pane = { id, name, element, term, resizeObserver, color, status: null, badge, stopButton, reopenButton, open: false, screenCheck: null, promptSeen: null };
   panes.set(id, pane);
   if (agent) showStatus(pane, 'starting');
   if (agent) window.shells.startAgent(id, agent.ticket, term.cols, term.rows);
@@ -686,17 +702,24 @@ function focusedPaneId(): number | null {
 
 // Shows a sub-agent's status on its badge. An ended one (passed, failed,
 // stopped) keeps its colour, so you can still tell which agent it was, and
-// loses its Stop button.
-function showStatus(pane: Pane, status: AgentStatus): void {
+// swaps its Stop button for Reopen.
+function showStatus(pane: Pane, status: AgentStatus, open = false): void {
   pane.status = status;
+  pane.open = open && !!OPEN_HELP[status];
   if (pane.badge) {
-    pane.badge.textContent = STATUS_TEXT[status];
+    pane.badge.textContent = pane.open ? `${STATUS_TEXT[status]} · open` : STATUS_TEXT[status];
     pane.badge.dataset.status = status;
-    pane.badge.title = STATUS_HELP[status];
+    pane.badge.title = pane.open ? OPEN_HELP[status]! : STATUS_HELP[status];
   }
   pane.element.dataset.status = status;
-  pane.element.classList.toggle('ended', !isActiveStatus(status));
-  if (pane.stopButton) pane.stopButton.hidden = !isActiveStatus(status);
+  pane.element.classList.toggle('ended', !isActiveStatus(status) && !pane.open);
+  if (pane.stopButton) {
+    pane.stopButton.hidden = !isActiveStatus(status) && !pane.open;
+    pane.stopButton.title = pane.open
+      ? `Close ${pane.name}'s Claude Code. Its result stays, and Reopen continues it later.`
+      : `Stop ${pane.name} and everything it started. Its pane stays, so you can read it.`;
+  }
+  if (pane.reopenButton) pane.reopenButton.hidden = isActiveStatus(status) || pane.open;
   updateStopAll();
 }
 
@@ -733,10 +756,10 @@ function checkScreenSoon(pane: Pane): void {
 }
 
 // main.ts says a sub-agent's status changed.
-window.shells.onAgentStatus((id, status) => {
+window.shells.onAgentStatus((id, status, open) => {
   const pane = panes.get(id);
   if (!pane || !(status in STATUS_TEXT)) return;
-  showStatus(pane, status as AgentStatus);
+  showStatus(pane, status as AgentStatus, open);
   if (status === 'running') checkScreenSoon(pane);
 });
 
@@ -748,12 +771,13 @@ window.shells.onOutput((id, data) => {
 });
 
 // A smaller pane's PowerShell ended by itself (you typed `exit`): close it.
-// A sub-agent's pane stays if it was stopped, or if its PowerShell ended
-// while it was still running, so you can read what happened; × closes it.
+// A sub-agent's pane stays if it was stopped (also a done one's open Claude
+// Code), or if its PowerShell ended while it was still running, so you can
+// read what happened; × closes it.
 window.shells.onExit((id) => {
   if (id === PROCTOR_ID) return;
   const pane = panes.get(id);
-  if (pane && (pane.status === 'stopped' || pane.status === 'running' || pane.status === 'waiting')) {
+  if (pane && (pane.open || pane.status === 'stopped' || pane.status === 'running' || pane.status === 'waiting')) {
     if (pane.screenCheck !== null) clearTimeout(pane.screenCheck);
     pane.screenCheck = null;
     return;

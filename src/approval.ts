@@ -21,6 +21,8 @@ export interface ApprovalInfo {
   worksIn: string; // the folder, relative to the project
   readOnly: boolean;
   edits: string[]; // the paths it will edit, relative to the project
+  editsAsk: string[]; // of those, the ones whose edits still ask (no rule could be written)
+  resumes: string | null; // a reopen: the earlier request whose conversation continues
   model: string | null;
   check: string | null; // the command that must succeed for it to pass
   task: string; // exactly what the sub-agent gets

@@ -53,6 +53,7 @@ dl {
 }
 
 dt { color: #8f8f8f; }
+dt[hidden], dd[hidden] { display: none; }
 
 dd {
   margin: 0;
@@ -66,6 +67,7 @@ dd li::before { content: "\2022  "; color: #8f8f8f; }
 dd p { margin: 0; }
 dd .plain { font-family: "Segoe UI", system-ui, sans-serif; font-size: 13px; color: #8f8f8f; }
 dd .readonly { font-family: "Segoe UI", system-ui, sans-serif; font-size: 13px; color: #c8c8c8; }
+dd .how { font-family: "Segoe UI", system-ui, sans-serif; font-size: 13px; color: #8f8f8f; margin-top: 4px; }
 
 h2 {
   flex: none;

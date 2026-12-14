@@ -354,6 +354,22 @@ body {
 .pane-stop:hover { background: #c42b1c; color: #ffffff; }
 .pane-stop[hidden] { display: none; }
 
+/* Reopen: on a sub-agent's title bar once it has ended. */
+.pane-reopen {
+  flex: 0 0 auto;
+  height: 20px;
+  margin-right: 2px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 4px;
+  background: #222222;
+  color: #ededed;
+  font: 600 11px "Segoe UI", system-ui, sans-serif;
+  cursor: pointer;
+}
+.pane-reopen:hover { background: #ff5a1f; color: #0a0a0a; }
+.pane-reopen[hidden] { display: none; }
+
 .pane-close,
 .pane-zoom {
   flex: 0 0 auto;

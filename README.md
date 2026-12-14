@@ -37,9 +37,13 @@ stand-in that prints how Claude Code was launched, instead of a real Claude sess
   needed. The **house** at the top left opens the **Projects page**: recent projects, **your GitHub
   repos** (with Clone and open), and **Upload to GitHub** for the open project. A **Proctor |
   Terminal** switch picks between the Proctor with sub-agents and plain PowerShell windows only.
-- **Pin and Settings (now):** the **pin** keeps mtos on top of every other window. The **gear** opens
+- **Pin and Settings:** the **pin** keeps mtos on top of every other window. The **gear** opens
   **Settings**, where you can set keys that answer **1. Yes** when Claude Code asks to run a Bash or
   PowerShell command, inside mtos or from any program.
+- **Speed updates (now):** a sub-agent's edits inside its own paths go through **without asking**
+  (commands still ask). A sub-agent says when it is **done**: mtos runs its check at once and frees
+  its place, while its Claude Code stays open for you. An ended sub-agent can be **reopened** where it
+  left off, from its pane or by the Proctor. The Proctor's rules teach it to write short, focused tasks.
 
 ## Run it
 
@@ -316,7 +320,7 @@ same from the keyboard.
 3. It checks:
    - the signature was made with the Proctor's key, and this request wasn't sent before;
    - `folder` and `owns` are inside the project;
-   - no `owns` path overlaps a queued or running sub-agent's;
+   - no `owns` path overlaps a queued, running or still open sub-agent's;
    - there is room for a pane;
    - the name and task hold no control characters, and `model` is a plain model name;
    - `check`, if given, is one line of plain text (at most 500 characters), and the sub-agent isn't
@@ -332,14 +336,17 @@ same from the keyboard.
    **queued**, and starts by itself when a running one ends (step 4). Starting means a PowerShell running
    `powershell.exe -NoLogo -NoExit -ExecutionPolicy RemoteSigned -File .agent-terminal\run-agent.ps1 -TaskFile <its task file>`.
    The script starts `claude <task> --permission-mode manual`, plus `--model <model>` if one was
-   asked for, and the read-only flags (below) for read-only sub-agents. "Manual" is Claude Code's
-   name for its normal mode, where it asks you before each edit or command.
-8. When claude exits, the script runs the request's **check**, if it has one and claude exited
+   asked for, `--session-id <a new ID>` and `--append-system-prompt <the done instruction>`
+   (speed updates, below), then the read-only flags (below) for read-only sub-agents, or the edit
+   rules for the others. "Manual" is Claude Code's name for its normal mode, where it asks you
+   before each command, and before each edit outside the sub-agent's own paths.
+8. When it says it is done, mtos runs its **check** while its Claude Code stays open (speed updates,
+   below). When claude exits, the script runs the check, if there is one and claude exited
    normally (step 4, below). Then the pane stays: a grey "-- agent ended (exit code N; check passed) --"
    line, then a normal PowerShell prompt. The pane keeps its slot until you type `exit` or click ×.
 9. The result file says `denied` or `approved`, then `queued` (if it waits) and `running`, and at the
-   end `passed`, `failed` or `stopped`, with the details below. From then on, its `owns` paths are
-   free again. If the folder changed after you approved, it says `rejected` instead, with a reason
+   end `passed`, `failed` or `stopped`, with the details below. Once its Claude Code has closed, its
+   `owns` paths are free again. If the folder changed after you approved, it says `rejected` instead, with a reason
    starting "not started:".
 
 ### Status, Stop and checks (step 4)
@@ -352,6 +359,7 @@ same from the keyboard.
 | **running** (blue) | Claude Code is working, or after it exits, its check is running. |
 | **waiting for approval** (orange, and the pane's border turns orange) | Claude Code is asking you something in this pane, such as "Do you want to make this edit?". |
 | **passed** (green) | It ended: Claude Code exited normally, and its check (if it had one) succeeded. |
+| **passed · open** / **failed · open** | It said its task is done and its check ran; its Claude Code is still open, so you can keep talking to it. Stop closes it. |
 | **failed** (red) | It ended without passing: Claude Code failed or didn't start, or its check failed or took too long. The pane says why. |
 | **stopped** (grey) | You stopped it, closed its pane, or closed mtos. |
 
@@ -385,6 +393,37 @@ what will run.
   changed and deleted files there, plus `git diff --stat` against the last commit. mtos also looks
   when the sub-agent starts: if its paths already had uncommitted changes then, the summary lists
   them separately, since they weren't its doing.
+
+### Speed updates: edits up front, done, Reopen
+
+These came from timing a real run (alarmMe), where the sub-agents' time went to 58 approval
+prompts, finished agents sitting idle while marked running, and a closed pane starting over.
+
+**Edits up front.** For each path in `owns`, mtos gives claude two allow rules,
+`--allowedTools "Edit(//c/…/path)" "Edit(//c/…/path/**)"` (Claude Code's own rule form on
+Windows; Edit rules cover Write too), and a deny rule for the project's `.agent-terminal` folder.
+So edits inside its own paths go through without a question; every command, and any other edit,
+still asks you. A path whose name holds a character Claude Code reads as a pattern (like
+`copy (2)`) gets no rule, so its edits keep asking, and the approval window says which.
+`permissions.ts` builds the rules.
+
+**Done.** Every sub-agent is told (with `--append-system-prompt`) to end its last message with a
+short summary and the line `[mtos: done]` when its task is finished. Claude Code writes each
+conversation to a transcript file, and mtos knows which, because it picked the session ID. When
+an assistant message that ended the turn finishes with that line, mtos runs the check itself
+(the same command, from the project's top folder), writes the result and summary with the agent's
+own words (`said`), and frees its place, so a queued sub-agent starts. Its Claude Code stays open
+(`"claudeOpen": true`, badge *passed · open*): you can keep talking to it, and it keeps its paths
+until it closes. If it does more and says done again, the result is rewritten. Stop, ×, switching
+project or mode, and closing mtos close its Claude Code and keep the result. `transcript.ts` does
+the reading.
+
+**Reopen.** Each sub-agent gets a session ID when it first starts, kept in mtos's own data (never
+in the project, where a sub-agent could change it). An ended pane shows **Reopen**: the same pane
+starts `claude --resume <its session>`, so the conversation carries on, with the same folder, paths,
+model and limits. The paths and folder are checked again first. The Proctor can do the same with a
+request holding `"resume": "<earlier request name>"` and a new task; everything else comes from
+mtos's record. `sessions.ts` keeps the record (the newest 200, about 300 bytes each).
 
 **The approval window (review fix 4):** it used to be a Windows message box, which crammed
 everything into one block of text. A long task pushed the folder and the paths off the bottom,
@@ -429,7 +468,8 @@ pane says what changed, and the result says `rejected`.
 `terminal` or `subagent`) in `AGENT_TERMINAL_KEY` and `AGENT_TERMINAL_ROLE`. A request only counts
 if it was signed with the Proctor's key. A sub-agent reading its own environment finds a different
 key, so sub-agents can't make requests, even though they share the project folder and read the
-same `CLAUDE.md`. Normal permission mode is the second guard: you see every file it tries to write.
+same `CLAUDE.md`. Normal permission mode is the second guard: you see every command it tries to run,
+and every edit outside its own paths. It can't edit mtos's folder in the project at all.
 
 **Why sign instead of sending the key:** the request files sit in the project, where every
 sub-agent works. When they held the key, a sub-agent could read a waiting file (it waits there
@@ -564,8 +604,9 @@ pinned shortcut reopens the app. Git skips `*.lnk`: a shortcut holds this PC's o
 1. reads the task file and checks its fingerprint;
 2. takes the last look at its folder (above): exactly the folder the app checked, with no link in
    its path, or it stops there and claude never starts;
-3. builds claude's argument list (task, `--permission-mode manual`, optional `--model`, the
-   read-only flags);
+3. builds claude's argument list (task, `--permission-mode manual`, optional `--model`, then
+   `--session-id <id>`, or `--resume <id>` with no task when you reopen it,
+   `--append-system-prompt` with the done instruction, and the read-only flags or the edit rules);
 4. quotes each argument itself and starts claude in the same console;
 5. waits for claude to exit;
 6. new: if the request has a check and claude exited normally, prints a hidden "check starting"
@@ -643,6 +684,18 @@ or stars in a file name aren't read as patterns), plus `git diff --stat` against
 `plainTail()` turns a check's raw terminal output into plain text: colours and cursor codes
 removed, and a line a progress bar rewrote in place kept only in its last version. `writeSummary()`
 writes `<request>.summary.md`.
+
+**src/permissions.ts** (speed updates): turns a sub-agent's owned paths into Claude Code Edit allow
+rules, and mtos's folder into a deny rule. Paths it can't write safely as a rule are left out (their
+edits keep asking).
+
+**src/sessions.ts** (speed updates): mtos's record of each sub-agent's Claude Code session, in its
+own data folder: which project and request, the session ID, folder, paths, model and check. Reopen
+and `"resume"` requests read it.
+
+**src/transcript.ts** (speed updates): the done instruction, and the watcher that reads a sub-agent's
+transcript as it grows and reports each turn that ends with `[mtos: done]` (once per message, never
+its helper agents' lines or lines from before it started).
 
 **src/proctor-rules.md** (new, replaces `playground/CLAUDE.md`): the Proctor's instructions, which
 mtos copies into each project's `CLAUDE.md`. They start with a role check, because sub-agents work
@@ -751,8 +804,10 @@ process. The echo comes back as `shell:output` for pane 4 and is drawn in pane 4
 6. run-agent.ps1 checks the task file, removes those secrets from its environment, takes its own
    last look at the folder, and starts claude with the quoted argument list.
 7. You work with claude in the pane; when it asks permission, the badge says *waiting for
-   approval*. When claude exits normally, the script runs `npm test` in the same pane, then
-   prints "agent ended" and the hidden signal with both results.
+   approval*. When it ends a message with `[mtos: done]`, main.ts runs `npm test` itself and writes
+   the result (badge *passed · open*); its slot goes to the next queued one. When claude exits
+   normally, the script runs `npm test` in the same pane, then prints "agent ended" and the hidden
+   signal with both results.
 8. main.ts sees the signal: passed if claude exited with 0 and `npm test` succeeded, failed if not.
    It frees the paths, starts the next queued sub-agent, and writes the result file and
    `fix-1.summary.md` (what changed, from git). The pane carries on as PowerShell.

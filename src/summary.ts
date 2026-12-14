@@ -98,6 +98,8 @@ export interface AgentSummary {
   after: Changes;
   started: string | null;
   ended: string;
+  said?: string | null; // its last message when it said its task is done
+  claudeOpen?: boolean; // ...and its Claude Code is still open
 }
 
 // Writes .agent-terminal/results/<request>.summary.md and returns its path
@@ -109,7 +111,7 @@ export function writeSummary(root: string, requestFile: string, s: AgentSummary)
   const lines: string[] = [];
   lines.push(`# Sub-agent "${s.name}": ${s.status}`, '');
   lines.push(`- Status: **${s.status}**: ${s.why}.`);
-  lines.push(`- Claude Code: ${s.exitCode === null ? 'did not exit by itself' : `exited with code ${s.exitCode}`}.`);
+  lines.push(`- Claude Code: ${s.claudeOpen ? 'still open in its pane: matt can keep talking to it' : s.exitCode === null ? 'did not exit by itself' : `exited with code ${s.exitCode}`}.`);
   if (s.check) {
     lines.push(`- Check: \`${s.check.command}\`: ${s.check.result}${s.check.exitCode !== null ? ` (exit code ${s.check.exitCode})` : ''}.`);
   } else {
@@ -137,6 +139,9 @@ export function writeSummary(root: string, requestFile: string, s: AgentSummary)
   }
   if (s.check && s.check.output) {
     lines.push('', '## The check\'s last output', '', fence(s.check.output));
+  }
+  if (s.said) {
+    lines.push('', '## In its own words', '', 'Its last message, when it said its task was done (its claim: check the changes above):', '', fence(s.said));
   }
   lines.push('');
   try {

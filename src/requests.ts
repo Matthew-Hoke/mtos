@@ -19,6 +19,8 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { BrowserWindow } from 'electron';
 import { askInWindow, tellNotStarted } from './approval';
+import { editRules } from './permissions';
+import type { SessionRecord } from './sessions';
 
 // A request that passed every check.
 export interface AgentRequest {
@@ -31,6 +33,8 @@ export interface AgentRequest {
   readOnly: boolean;
   model: string | null; // a model name for claude's --model, or null for its default
   check: string | null; // a command that must succeed for it to pass, such as "npm test"
+  resume: string | null; // a reopen: the Claude Code session it continues (from mtos's own record)
+  resumes: string | null; // ...and the earlier request it reopens, as the Proctor named it
 }
 
 // Who a key belongs to. Every pane's process gets its own secret key.
@@ -45,6 +49,8 @@ export interface GatekeeperOptions {
   runningAgents(): AgentRequest[]; // queued and running, and approved ones whose pane is still opening
   hasRoomForPane(): boolean;
   openAgent(request: AgentRequest): void;
+  findSession(request: string): SessionRecord | undefined; // mtos's record of an earlier sub-agent in this project
+  sessionOpen(sessionId: string): boolean; // that session is still open in a pane
 }
 
 const MAX_NAME_LENGTH = 40;
@@ -204,9 +210,28 @@ function checkRequest(
     return { reasons: [...reasons, 'the request in "body" is not valid JSON'] };
   }
   if (!isObject(parsed)) return { reasons: [...reasons, 'the request in "body" is not a JSON object'] };
-  const r = parsed;
+  let r = parsed;
   const shownName = typeof r.name === 'string' ? r.name : undefined;
   if ('key' in r) reasons.push(`the request contains a "key": ${NEVER_THE_KEY}`);
+
+  // A reopen: "resume" names an earlier request in this project. Its folder,
+  // paths, read-only setting, model and check come from mtos's own record of
+  // that sub-agent (sessions.ts), never from this request or the project's
+  // files, and every check below runs on them again.
+  let earlier: SessionRecord | undefined;
+  if (r.resume !== undefined && r.resume !== null) {
+    if (typeof r.resume !== 'string' || !/^[A-Za-z0-9._-]{1,80}$/.test(r.resume)) {
+      reasons.push('"resume" must be the name of an earlier request in this project, such as "fix-tests-1"');
+    } else {
+      earlier = opts.findSession(r.resume);
+      if (!earlier) reasons.push(`"resume": mtos has no record of a sub-agent from a request named "${r.resume}" in this project`);
+      else if (opts.sessionOpen(earlier.sessionId)) reasons.push(`"resume": "${r.resume}" is still open in its pane; matt can use it there, or close its pane first`);
+    }
+    for (const field of ['folder', 'owns', 'readOnly', 'model', 'check']) {
+      if (field in r) reasons.push(`with "resume", leave out "${field}": it comes from the earlier sub-agent`);
+    }
+    if (earlier) r = { ...r, folder: earlier.folder, owns: earlier.owns, readOnly: earlier.readOnly, model: earlier.model, check: earlier.check };
+  }
 
   // The fields and their types.
   const name = typeof r.name === 'string' ? r.name.trim() : '';
@@ -282,21 +307,30 @@ function checkRequest(
 
   // The sub-agents already queued or running: no shared paths, and room on
   // screen. (A third one isn't refused: it waits in the queue.)
-  const running = opts.runningAgents();
-  for (const mine of owns) {
-    for (const agent of running) {
-      for (const theirs of agent.owns) {
-        if (isInsideOrSame(mine, theirs) || isInsideOrSame(theirs, mine)) {
-          reasons.push(`"owns" path ${show(root, mine)} overlaps ${show(root, theirs)}, owned by sub-agent "${agent.name}", which is queued or running`);
-        }
-      }
-    }
-  }
+  reasons.push(...ownsOverlap(root, owns, opts.runningAgents()).map((o) => `"owns" path ${o}, which is queued, running or still open`));
   if (!opts.hasRoomForPane()) reasons.push('there is no room for another pane (6 small panes are open); ask matt to close one');
   if (!opts.claudePath) reasons.push('claude.exe was not found on PATH');
 
   if (reasons.length > 0 || !folder || !folderId) return { reasons, name: shownName };
-  return { request: { file, name, task, folder, folderId, owns, readOnly, model, check }, reasons, name: shownName };
+  const resume = earlier ? earlier.sessionId : null;
+  const resumes = earlier ? earlier.request.replace(/\.json$/i, '') : null;
+  return { request: { file, name, task, folder, folderId, owns, readOnly, model, check, resume, resumes }, reasons, name: shownName };
+}
+
+// Where a sub-agent's paths overlap those of others (a folder overlaps
+// everything inside it), as "<mine> overlaps <theirs>, owned by sub-agent "<name>"".
+export function ownsOverlap(root: string, owns: string[], others: AgentRequest[]): string[] {
+  const out: string[] = [];
+  for (const mine of owns) {
+    for (const agent of others) {
+      for (const theirs of agent.owns) {
+        if (isInsideOrSame(mine, theirs) || isInsideOrSame(theirs, mine)) {
+          out.push(`${show(root, mine)} overlaps ${show(root, theirs)}, owned by sub-agent "${agent.name}"`);
+        }
+      }
+    }
+  }
+  return out;
 }
 
 // The first invisible or direction-changing character in a text, as
@@ -387,6 +421,8 @@ async function askToApprove(win: BrowserWindow | null, request: AgentRequest, ro
     worksIn: show(root, request.folder),
     readOnly: request.readOnly,
     edits: request.owns.map((p) => show(root, p)),
+    editsAsk: request.readOnly ? [] : editRules(request.owns).skipped.map((p) => show(root, p)),
+    resumes: request.resumes,
     model: request.model,
     check: request.check,
     task: request.task,
