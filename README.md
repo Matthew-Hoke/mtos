@@ -207,3 +207,52 @@ change something.
 - The approve keys and the *waiting for approval* badge recognise Claude Code's questions by their
   wording on screen. If a future Claude Code words them differently, they stop matching.
 - In File Explorer, `mtos.exe` shows Electron's icon. The window and the taskbar show the mtos icon.
+
+---
+
+## What's next: sub-agents in an Ubuntu box (a plan, not built yet)
+
+> **Nothing in this section is in the current download.** It is the plan for the next big step,
+> and it is still a draft.
+
+Today a sub-agent runs on Windows, next to your files and your logins. The plan moves every
+sub-agent into a locked-down Ubuntu "box" (WSL) that can't reach your PC or your logins. Inside
+it, Claude talks only to Anthropic, and commands can reach package sites at most. The Proctor stays
+on Windows and is the only part with the open internet. Think of the Proctor as
+the customs desk, which finds and checks outside code, and the box as the workshop, where
+sub-agents can work without stopping to ask, because nothing in there can do harm outside it.
+
+**Three modes.** mtos always starts as a plain terminal. Proctor mode has two speeds: Regular,
+where you approve things as they happen, and Overnight, where only things you approved earlier run
+and everything new waits on a morning list.
+
+![The three modes: Terminal, Proctor Regular and Proctor Overnight, and how you get into each](docs/box-plan/1-modes.png)
+
+**Regular: who sits where.** Windows on the left, the box on the right. Every yellow *YOU* is a
+step that waits for your click. The box can't reach out (the red line); Windows reads results out
+of it.
+
+![Regular mode: the Proctor and mtos on Windows, the reviewer, library and sub-agents in the Ubuntu box, with your approvals marked](docs/box-plan/2-diagram-regular.png)
+
+**Overnight: the same walls, fewer clicks.** Sub-agents start by themselves, but only with code you
+already approved. Anything new goes on the morning list.
+
+![Overnight mode: sub-agents start automatically, downloads and bringing work back wait for morning](docs/box-plan/3-diagram-overnight.png)
+
+**Terminal mode stays exactly as it is.** No Proctor, no sub-agents, no box.
+
+![Terminal mode: four plain PowerShell panes](docs/box-plan/4-terminal.png)
+
+**A repo's trip through customs.** Outside code is downloaded as files only, read line by line by
+a read-only reviewer inside the box, and used only after you approve that exact version.
+
+![The seven steps a repo goes through: find, download, deep read, report, approve, use, bring back](docs/box-plan/5-repo-steps.png)
+
+**Who approves what, and what has to be true first.** Phase 0 closes the box's remaining gaps
+before anything else is built.
+
+![Who approves each step in Regular and Overnight, and the Phase 0 checklist: four items done, six to do](docs/box-plan/6-approvals-and-phase0.png)
+
+**Build order and open questions.**
+
+![Phases 0 to 6, and five questions still to answer](docs/box-plan/7-build-order-questions.png)
